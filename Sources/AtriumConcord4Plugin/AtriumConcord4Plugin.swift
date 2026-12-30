@@ -155,11 +155,16 @@ public actor AtriumConcord4Plugin: AtriumPlugin {
         await connectPanel(context: context)
     }
 
-    public func stop() async {
+    private func disconnectClientOnly() async {
         if let client {
             await client.stop()
             self.client = nil
         }
+        pendingTargetStates.removeAll()
+    }
+
+    public func stop() async {
+        await disconnectClientOnly()
         if let context {
             for pNum in registeredPartitions {
                 await context.unregisterAccessory(id: Self.partitionAccessoryID(pNum))
@@ -170,13 +175,12 @@ public actor AtriumConcord4Plugin: AtriumPlugin {
         }
         registeredPartitions.removeAll()
         registeredZones.removeAll()
-        pendingTargetStates.removeAll()
     }
 
     public func reconfigure(config: [String: JSONValue]) async throws {
         self.config = config
         guard let context else { return }
-        await stop()
+        await disconnectClientOnly()
         await connectPanel(context: context)
     }
 
@@ -184,7 +188,7 @@ public actor AtriumConcord4Plugin: AtriumPlugin {
         let connType = config["connectionType"]?.stringValue ?? "tcp"
         guard connType == "tcp", let context else { return }
         await context.log(.info, "Network restored; reconnecting Concord 4 TCP bridge")
-        await stop()
+        await disconnectClientOnly()
         await connectPanel(context: context)
     }
 
@@ -200,7 +204,7 @@ public actor AtriumConcord4Plugin: AtriumPlugin {
             return .success("Requested Concord 4 equipment & dynamic state sync.")
 
         case "reconnect":
-            await stop()
+            await disconnectClientOnly()
             await connectPanel(context: context)
             return .success("Reconnecting to Concord 4 panel...")
 

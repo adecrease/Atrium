@@ -138,7 +138,7 @@ public actor AtriumLutronPlugin: AtriumPlugin {
         await connectIfPaired(context: context)
     }
 
-    public func stop() async {
+    private func disconnectClientOnly() async {
         pairingTask?.cancel()
         pairingTask = nil
         if let leapClient {
@@ -149,6 +149,10 @@ public actor AtriumLutronPlugin: AtriumPlugin {
             await gestureDetector.reset()
             self.gestureDetector = nil
         }
+    }
+
+    public func stop() async {
+        await disconnectClientOnly()
         if let context {
             for picoID in registeredSignatures.keys {
                 await context.unregisterAccessory(id: Self.accessoryID(for: picoID))
@@ -162,14 +166,14 @@ public actor AtriumLutronPlugin: AtriumPlugin {
     public func reconfigure(config: [String: JSONValue]) async throws {
         self.config = config
         guard let context else { return }
-        await stop()
+        await disconnectClientOnly()
         await connectIfPaired(context: context)
     }
 
     public func handleNetworkRestored() async {
         guard let context else { return }
         await context.log(.info, "Network restored; reconnecting Lutron LEAP hub")
-        await stop()
+        await disconnectClientOnly()
         await connectIfPaired(context: context)
     }
 
@@ -197,7 +201,7 @@ public actor AtriumLutronPlugin: AtriumPlugin {
             return .success("Discovered \(updated.count) Lutron Pico remote(s).")
 
         case "reconnect":
-            await stop()
+            await disconnectClientOnly()
             await connectIfPaired(context: context)
             return .success("Reconnecting to Lutron Smart Hub...")
 

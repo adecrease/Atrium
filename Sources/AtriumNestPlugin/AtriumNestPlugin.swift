@@ -172,11 +172,15 @@ public actor AtriumNestPlugin: AtriumPlugin {
         await connectSDM(context: context)
     }
 
-    public func stop() async {
+    private func disconnectClientOnly() async {
         if let client {
             await client.stopMonitoring()
             self.client = nil
         }
+    }
+
+    public func stop() async {
+        await disconnectClientOnly()
         if let context {
             for deviceID in registeredSignatures.keys {
                 await context.unregisterAccessory(id: Self.accessoryID(for: deviceID))
@@ -189,14 +193,14 @@ public actor AtriumNestPlugin: AtriumPlugin {
     public func reconfigure(config: [String: JSONValue]) async throws {
         self.config = config
         guard let context else { return }
-        await stop()
+        await disconnectClientOnly()
         await connectSDM(context: context)
     }
 
     public func handleNetworkRestored() async {
         guard let context else { return }
         await context.log(.info, "Network restored; reconnecting Google Nest SDM client")
-        await stop()
+        await disconnectClientOnly()
         await connectSDM(context: context)
     }
 
@@ -227,7 +231,7 @@ public actor AtriumNestPlugin: AtriumPlugin {
             return .success("Refreshed \(updated.count) Nest thermostat(s) via Google SDM.")
 
         case "reconnect":
-            await stop()
+            await disconnectClientOnly()
             await connectSDM(context: context)
             return .success("Reconnecting to Google Nest SDM...")
 
