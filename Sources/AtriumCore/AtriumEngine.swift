@@ -2,6 +2,7 @@ import AtriumHAP
 import AtriumIPC
 import AtriumSDK
 import Foundation
+import IOKit.pwr_mgt
 import Network
 
 /// Runtime telemetry snapshot of a single registered plugin shown in the Atrium Dashboard.
@@ -211,6 +212,7 @@ public actor AtriumEngine {
     private var pathMonitor: NWPathMonitor?
     private var lastPathStatus: NWPath.Status?
     private var appNapActivity: NSObjectProtocol?
+    private var systemSleepAssertionID: IOPMAssertionID = 0
 
     public init(
         paths: AtriumPaths = AtriumPaths(),
@@ -770,17 +772,31 @@ public actor AtriumEngine {
     }
 
     private func beginAppNapAssertion() {
-        guard appNapActivity == nil else { return }
-        let options: ProcessInfo.ActivityOptions = config.preventSystemSleep
-            ? [.idleSystemSleepDisabled, .userInitiated, .latencyCritical]
-            : [.userInitiatedAllowingIdleSystemSleep, .latencyCritical]
-        let reason = config.preventSystemSleep
-            ? "Atrium HomeKit/Matter hub (prevent idle system sleep)"
-            : "Atrium HomeKit hub and plugin runtime"
-        appNapActivity = ProcessInfo.processInfo.beginActivity(
-            options: options,
-            reason: reason
-        )
+        if appNapActivity == nil {
+            let options: ProcessInfo.ActivityOptions = config.preventSystemSleep
+                ? [.idleSystemSleepDisabled, .userInitiated, .latencyCritical]
+                : [.userInitiatedAllowingIdleSystemSleep, .latencyCritical]
+            let reason = config.preventSystemSleep
+                ? "Atrium HomeKit/Matter hub (prevent idle system sleep)"
+                : "Atrium HomeKit hub and plugin runtime"
+            appNapActivity = ProcessInfo.processInfo.beginActivity(
+                options: options,
+                reason: reason
+            )
+        }
+
+        if config.preventSystemSleep && systemSleepAssertionID == 0 {
+            var assertionID: IOPMAssertionID = 0
+            let result = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventSystemSleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Atrium HomeKit/Matter hub (prevent system sleep)" as CFString,
+                &assertionID
+            )
+            if result == kIOReturnSuccess {
+                systemSleepAssertionID = assertionID
+            }
+        }
     }
 
     private func refreshPowerAssertion() {
@@ -792,6 +808,10 @@ public actor AtriumEngine {
         if let activity = appNapActivity {
             ProcessInfo.processInfo.endActivity(activity)
             appNapActivity = nil
+        }
+        if systemSleepAssertionID != 0 {
+            IOPMAssertionRelease(systemSleepAssertionID)
+            systemSleepAssertionID = 0
         }
     }
 }

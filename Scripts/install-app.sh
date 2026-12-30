@@ -51,5 +51,9 @@ echo "==> Installed ${TARGET_APP}"
 
 if [[ "$NO_LAUNCH" == "false" ]]; then
   echo "==> Launching ${TARGET_APP}..."
-  open "$TARGET_APP"
+  sleep 1
+  if ! open "$TARGET_APP"; then
+    sleep 1
+    open -n "$TARGET_APP"
+  fi
 fi
