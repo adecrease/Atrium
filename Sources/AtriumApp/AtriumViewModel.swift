@@ -1,0 +1,383 @@
+import AppKit
+import AtriumCore
+import AtriumProtectPlugin
+import AtriumSDK
+import Foundation
+import Observation
+import ServiceManagement
+import UniformTypeIdentifiers
+
+@MainActor
+@Observable
+final class AtriumViewModel {
+    let engine: AtriumEngine
+
+    var snapshot: AtriumEngineSnapshot = .empty
+    var launchAtLogin: Bool = false
+    var isBusy: Bool = false
+    var bannerMessage: String?
+    var bannerIsError: Bool = false
+
+    private var started = false
+    private var pollTask: Task<Void, Never>?
+
+    var appBundlePath: String {
+        Bundle.main.bundleURL.path
+    }
+
+    var isInstalledInApplications: Bool {
+        appBundlePath.hasPrefix("/Applications/")
+    }
+
+    init() {
+        self.engine = AtriumEngine()
+        refreshLaunchAtLoginStatus()
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+
+        Task {
+            await engine.registerPlugin(AtriumProtectPlugin())
+            _ = await engine.discoverExternalPlugins()
+            await engine.start()
+            await refreshSnapshot()
+            startPolling()
+        }
+    }
+
+    func restartHub() {
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            await engine.restartHub()
+            await refreshSnapshot()
+            showBanner("Restarted Atrium Hub.", isError: false)
+        }
+    }
+
+    func shutdownAndQuit() {
+        pollTask?.cancel()
+        Task {
+            await engine.stop()
+            NSApplication.shared.terminate(nil)
+        }
+    }
+
+    func refreshSnapshot() async {
+        snapshot = await engine.snapshot(logLimit: 400)
+    }
+
+    func setPluginEnabled(_ pluginID: String, isEnabled: Bool) {
+        Task {
+            await engine.setPluginEnabled(pluginID, isEnabled: isEnabled)
+            await refreshSnapshot()
+        }
+    }
+
+    func setPluginBridgeMode(_ pluginID: String, mode: PluginBridgeMode) {
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            await engine.setPluginBridgeMode(pluginID, mode: mode)
+            await refreshSnapshot()
+            let pluginName = snapshot.plugins.first(where: { $0.id == pluginID })?.manifest.name ?? pluginID
+            switch mode {
+            case .childBridge:
+                showBanner("\(pluginName) is now using a dedicated Child Bridge. Pair it via Pair QR.", isError: false)
+            case .mainBridge:
+                showBanner("\(pluginName) switched back to the Main Atrium Hub bridge.", isError: false)
+            }
+        }
+    }
+
+    func restartPlugin(_ pluginID: String) {
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            await engine.restartPlugin(pluginID)
+            await refreshSnapshot()
+            showBanner("Restarted plugin.", isError: false)
+        }
+    }
+
+    func savePluginConfig(
+        pluginID: String,
+        settings: [String: JSONValue],
+        secrets: [String: String]
+    ) {
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            do {
+                try await engine.updatePluginConfiguration(
+                    pluginID: pluginID,
+                    settings: settings,
+                    secrets: secrets
+                )
+                await refreshSnapshot()
+                showBanner("Saved configuration.", isError: false)
+            } catch {
+                showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func performAction(
+        pluginID: String,
+        actionID: String,
+        payload: [String: JSONValue] = [:]
+    ) {
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            do {
+                let result = try await engine.performPluginAction(
+                    pluginID: pluginID,
+                    actionID: actionID,
+                    payload: payload
+                )
+                await refreshSnapshot()
+                showBanner(result.message, isError: !result.ok)
+            } catch {
+                showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func resetPairing(bridgeID: String) {
+        Task {
+            do {
+                try await engine.resetPairing(forBridgeID: bridgeID)
+                await refreshSnapshot()
+                showBanner("HomeKit pairing reset. Ready to pair again.", isError: false)
+            } catch {
+                showBanner("Reset failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func writeCharacteristic(
+        pluginID: String,
+        accessoryID: String,
+        serviceID: String,
+        characteristic: CharacteristicKind,
+        value: CharacteristicValue
+    ) {
+        Task {
+            await engine.writeCharacteristicFromUI(
+                pluginID: pluginID,
+                accessoryID: accessoryID,
+                serviceID: serviceID,
+                characteristic: characteristic,
+                value: value
+            )
+            await refreshSnapshot()
+        }
+    }
+
+    func fetchCameraSnapshot(bridgeID: String, maxPixelSize: Int = 640) async -> NSImage? {
+        guard let data = await engine.fetchCameraSnapshot(bridgeID: bridgeID, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        return NSImage(data: data)
+    }
+
+    func rescanExternalPlugins() {
+        Task {
+            let count = await engine.discoverExternalPlugins()
+            await refreshSnapshot()
+            if count > 0 {
+                showBanner("Discovered \(count) new external plugin(s).", isError: false)
+            } else {
+                showBanner("No new external plugins found in plugins folder.", isError: false)
+            }
+        }
+    }
+
+    func updateHubName(_ name: String) {
+        updateMainBridgeConfig(name: name, port: snapshot.mainBridgePort)
+    }
+
+    func updateMainBridgeConfig(name: String, port: UInt16?) {
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            do {
+                try await engine.updateMainBridgeConfig(name: name, port: port)
+                await refreshSnapshot()
+                showBanner("Updated Main Bridge settings.", isError: false)
+            } catch {
+                showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func updateChildBridgeConfig(pluginID: String, name: String?, port: UInt16?) {
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            do {
+                try await engine.updateChildBridgeConfig(pluginID: pluginID, name: name, port: port)
+                await refreshSnapshot()
+                showBanner("Updated Child Bridge settings.", isError: false)
+            } catch {
+                showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func setTemperatureUnit(_ unit: TemperatureDisplayUnit) {
+        Task {
+            do {
+                try await engine.setTemperatureUnit(unit)
+                await refreshSnapshot()
+            } catch {
+                showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    // MARK: - Backup & Restore
+
+    func exportBackup(includeSecrets: Bool) {
+        let panel = NSSavePanel()
+        panel.title = "Export Atrium Hub Backup"
+        panel.allowedContentTypes = [.zip]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "Atrium-Backup-\(Self.dateStamp()).zip"
+
+        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
+
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            do {
+                let summary = try await engine.exportBackup(to: destinationURL, includeSecrets: includeSecrets)
+                let secretsNote = summary.manifest.includesSecrets ? "including secrets" : "without secrets"
+                showBanner("Exported backup to \(destinationURL.lastPathComponent) (\(secretsNote)).", isError: false)
+            } catch {
+                showBanner("Backup failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func restoreBackup() {
+        let panel = NSOpenPanel()
+        panel.title = "Restore Atrium Hub Backup"
+        panel.allowedContentTypes = [.zip]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+
+        guard panel.runModal() == .OK, let archiveURL = panel.url else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Restore Atrium Backup?"
+        alert.informativeText = "Restoring \"\(archiveURL.lastPathComponent)\" will replace your current hub configuration, accessory IDs, and HomeKit pairings, then restart Atrium Hub."
+        alert.addButton(withTitle: "Restore & Restart")
+        alert.addButton(withTitle: "Cancel")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            do {
+                let summary = try await engine.restoreBackup(from: archiveURL)
+                await refreshSnapshot()
+                showBanner("Restored backup for '\(summary.manifest.hubName)' and restarted Atrium Hub.", isError: false)
+            } catch {
+                showBanner("Restore failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    // MARK: - Logs & Folders
+
+    func clearLogs() {
+        Task {
+            await engine.logHub.clear()
+            await refreshSnapshot()
+        }
+    }
+
+    func exportLogs() {
+        let panel = NSSavePanel()
+        panel.title = "Export Atrium Logs"
+        panel.allowedContentTypes = [.log, .plainText]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "Atrium-Logs-\(Self.dateStamp()).log"
+
+        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
+
+        Task {
+            let text = await engine.logHub.exportLogsText(includeDiskHistory: true)
+            do {
+                try text.write(to: destinationURL, atomically: true, encoding: .utf8)
+                showBanner("Exported logs to \(destinationURL.lastPathComponent).", isError: false)
+            } catch {
+                showBanner("Log export failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func revealExternalPluginsFolder() {
+        let dir = engine.paths.externalPluginsDirectoryURL
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        NSWorkspace.shared.open(dir)
+    }
+
+    func revealDataFolder() {
+        let dir = engine.paths.baseDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        NSWorkspace.shared.open(dir)
+    }
+
+    func revealLogsFolder() {
+        let dir = engine.paths.logsDirectoryURL
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        NSWorkspace.shared.open(dir)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            refreshLaunchAtLoginStatus()
+        } catch {
+            showBanner("Launch at Login requires running Atrium from /Applications/Atrium.app.", isError: true)
+            refreshLaunchAtLoginStatus()
+        }
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    private func showBanner(_ message: String, isError: Bool) {
+        bannerMessage = message
+        bannerIsError = isError
+    }
+
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled, let self else { break }
+                await self.refreshSnapshot()
+            }
+        }
+    }
+
+    private static func dateStamp() -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd-HHmm"
+        return fmt.string(from: Date())
+    }
+}
