@@ -45,6 +45,7 @@ public actor ExternalPluginAdapter: AtriumPlugin {
     private var currentConfig: [String: JSONValue] = [:]
     private var socketServer: UnixDomainSocketServer?
     private var process: Process?
+    private var stderrReadHandle: FileHandle?
     private var processStartedAt: Date?
     private var totalRestarts = 0
     private var sessionToken: String = ""
@@ -197,9 +198,18 @@ public actor ExternalPluginAdapter: AtriumPlugin {
         proc.standardError = stderrPipe
         proc.standardOutput = FileHandle.nullDevice
 
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        let readHandle = stderrPipe.fileHandleForReading
+        self.stderrReadHandle = readHandle
+
+        readHandle.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            if data.isEmpty {
+                // EOF: detach immediately or Foundation's FileHandle dispatch source spins at 100% CPU.
+                handle.readabilityHandler = nil
+                try? handle.close()
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
             let lines = text.split(whereSeparator: \.isNewline).map(String.init)
             Task {
                 for line in lines where !line.isEmpty {
@@ -209,13 +219,15 @@ public actor ExternalPluginAdapter: AtriumPlugin {
         }
 
         proc.terminationHandler = { [weak self] terminated in
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
             Task {
                 await self?.handleProcessTerminated(status: terminated.terminationStatus)
             }
         }
 
         try proc.run()
+        try? stderrPipe.fileHandleForWriting.close()
         self.process = proc
         self.processStartedAt = Date()
 
@@ -602,6 +614,12 @@ public actor ExternalPluginAdapter: AtriumPlugin {
         if let cont = helloContinuation {
             helloContinuation = nil
             cont.resume(throwing: ExternalPluginError.notRunning)
+        }
+
+        if let handle = stderrReadHandle {
+            handle.readabilityHandler = nil
+            try? handle.close()
+            stderrReadHandle = nil
         }
 
         if let proc = process {

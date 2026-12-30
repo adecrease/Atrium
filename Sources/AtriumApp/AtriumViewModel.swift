@@ -58,6 +58,7 @@ final class AtriumViewModel {
     }
 
     func shutdownAndQuit() {
+        AtriumAppDelegate.shared?.allowTermination = true
         pollTask?.cancel()
         Task {
             await engine.stop()

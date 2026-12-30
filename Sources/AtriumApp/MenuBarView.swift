@@ -104,11 +104,10 @@ struct MenuBarView: View {
                 MenuBarHoverRow(
                     title: "Quit Atrium",
                     systemImage: nil,
-                    shortcutText: "⌘Q"
+                    shortcutText: nil
                 ) {
                     viewModel.shutdownAndQuit()
                 }
-                .keyboardShortcut("q")
             }
         }
         .padding(12)
