@@ -19,16 +19,40 @@ public enum ProtectChannelPreference: String, Sendable, Codable, Equatable, Case
     }
 }
 
+/// Controls whether a UniFi Protect camera maintains an always-on RTSPS stream (required for HKSV)
+/// or connects on-demand only while Apple Home Live View is open (0% idle CPU & zero idle LAN bandwidth).
+public enum ProtectStreamMode: String, Sendable, Codable, Equatable, CaseIterable {
+    case alwaysOn
+    case onDemand
+
+    public var label: String {
+        switch self {
+        case .alwaysOn: return "Always-On (HKSV)"
+        case .onDemand: return "On-Demand (Low CPU)"
+        }
+    }
+}
+
 /// Persisted per-camera settings inside `AtriumProtectPlugin`'s config dictionary.
 public struct ProtectCameraPreference: Sendable, Codable, Equatable {
     public var displayName: String
     public var isEnabled: Bool
     public var channel: ProtectChannelPreference
+    public var streamMode: ProtectStreamMode
+    public var exposeSmartDetectSensors: Bool
 
-    public init(displayName: String, isEnabled: Bool = false, channel: ProtectChannelPreference = .auto) {
+    public init(
+        displayName: String,
+        isEnabled: Bool = false,
+        channel: ProtectChannelPreference = .auto,
+        streamMode: ProtectStreamMode = .alwaysOn,
+        exposeSmartDetectSensors: Bool = false
+    ) {
         self.displayName = displayName
         self.isEnabled = isEnabled
         self.channel = channel
+        self.streamMode = streamMode
+        self.exposeSmartDetectSensors = exposeSmartDetectSensors
     }
 
     public func toJSONValue() -> JSONValue {
@@ -36,6 +60,8 @@ public struct ProtectCameraPreference: Sendable, Codable, Equatable {
             "displayName": .string(displayName),
             "isEnabled": .bool(isEnabled),
             "channel": .string(channel.rawValue),
+            "streamMode": .string(streamMode.rawValue),
+            "exposeSmartDetectSensors": .bool(exposeSmartDetectSensors),
         ])
     }
 
@@ -44,7 +70,16 @@ public struct ProtectCameraPreference: Sendable, Codable, Equatable {
         let enabled = value["isEnabled"]?.boolValue ?? false
         let channelRaw = value["channel"]?.stringValue ?? "auto"
         let channel = ProtectChannelPreference(rawValue: channelRaw) ?? .auto
-        return ProtectCameraPreference(displayName: name, isEnabled: enabled, channel: channel)
+        let modeRaw = value["streamMode"]?.stringValue ?? "alwaysOn"
+        let streamMode = ProtectStreamMode(rawValue: modeRaw) ?? .alwaysOn
+        let smartSensors = value["exposeSmartDetectSensors"]?.boolValue ?? false
+        return ProtectCameraPreference(
+            displayName: name,
+            isEnabled: enabled,
+            channel: channel,
+            streamMode: streamMode,
+            exposeSmartDetectSensors: smartSensors
+        )
     }
 }
 
@@ -54,6 +89,7 @@ public enum ProtectCameraWorkerState: String, Sendable, Equatable {
     case stopped
     case starting
     case streaming
+    case standby
     case reconnecting
     case needsStreams
     case error
@@ -64,6 +100,7 @@ public enum ProtectCameraWorkerState: String, Sendable, Equatable {
         case .stopped: return "Stopped"
         case .starting: return "Starting"
         case .streaming: return "Streaming"
+        case .standby: return "Standby"
         case .reconnecting: return "Reconnecting"
         case .needsStreams: return "Enable RTSPS"
         case .error: return "Error"
@@ -85,13 +122,20 @@ public actor ProtectCameraWorker {
 
     private let ringBuffer = GOPRingBuffer(maxDurationSeconds: 8.0)
     private var rtspClient: RTSPSClient?
+    private var activeRawURL: String?
     private var cameraHandle: (any CameraAccessoryHandle)?
     private var watchdogTask: Task<Void, Never>?
+    private var idleDisconnectTask: Task<Void, Never>?
+    private var activeLiveViewers = 0
 
     private var state: ProtectCameraWorkerState = .disabled
     private var lastError: String?
     private var isMotionActive = false
     private var lastMotionAt: Date?
+    private var activeSmartDetections: Set<String> = []
+    private var smartDetectResetTasks: [String: Task<Void, Never>] = [:]
+
+    private static let supportedHomeKitSmartTypes = ["person", "vehicle", "animal", "package"]
 
     public init(
         camera: ProtectCamera,
@@ -127,23 +171,28 @@ public actor ProtectCameraWorker {
         }
 
         activeQuality = quality
+        activeRawURL = rawURL
         state = .starting
         lastError = nil
 
-        // 1. Connect RTSPS ingest (best-effort short warmup so SPS reports exact native resolution)
-        do {
-            try await connectRTSP(rawURL: rawURL)
-            try? await Task.sleep(for: .milliseconds(700))
-        } catch {
-            await context.log(.warning, "Initial RTSPS connect failed for \(camera.name): \(error.localizedDescription)")
-            lastError = error.localizedDescription
-            state = .reconnecting
+        if preference.streamMode == .alwaysOn {
+            // 1. Connect RTSPS ingest (best-effort short warmup so SPS reports exact native resolution)
+            do {
+                try await connectRTSP(rawURL: rawURL)
+                try? await Task.sleep(for: .milliseconds(700))
+            } catch {
+                await context.log(.warning, "Initial RTSPS connect failed for \(camera.name): \(error.localizedDescription)")
+                lastError = error.localizedDescription
+                state = .reconnecting
+            }
         }
 
         // 2. Register standalone HomeKit Camera accessory via AtriumSDK
         do {
             try await registerCameraIfNeeded()
-            if state == .starting {
+            if preference.streamMode == .onDemand {
+                state = .standby
+            } else if state == .starting {
                 state = .streaming
             }
         } catch {
@@ -153,13 +202,23 @@ public actor ProtectCameraWorker {
             return
         }
 
-        // 3. Start stall watchdog + exponential-backoff reconnect
-        startWatchdog(rawURL: rawURL)
+        // 3. Start stall watchdog + exponential-backoff reconnect for always-on cameras
+        if preference.streamMode == .alwaysOn {
+            startWatchdog(rawURL: rawURL)
+        }
     }
 
     public func stop() async {
         watchdogTask?.cancel()
         watchdogTask = nil
+        idleDisconnectTask?.cancel()
+        idleDisconnectTask = nil
+        for task in smartDetectResetTasks.values {
+            task.cancel()
+        }
+        smartDetectResetTasks.removeAll()
+        activeSmartDetections.removeAll()
+        activeLiveViewers = 0
 
         if cameraHandle != nil {
             await context.unregisterAccessory(id: camera.id)
@@ -168,6 +227,7 @@ public actor ProtectCameraWorker {
 
         await rtspClient?.stopGracefully()
         rtspClient = nil
+        activeRawURL = nil
 
         state = preference.isEnabled ? .stopped : .disabled
     }
@@ -175,6 +235,8 @@ public actor ProtectCameraWorker {
     public func applyPreference(_ newPref: ProtectCameraPreference) async {
         let wasEnabled = preference.isEnabled
         let oldChannel = preference.channel
+        let oldMode = preference.streamMode
+        let oldSmart = preference.exposeSmartDetectSensors
         preference = newPref
 
         if !newPref.isEnabled {
@@ -183,7 +245,15 @@ public actor ProtectCameraWorker {
             return
         }
 
-        if !wasEnabled || oldChannel != newPref.channel || state == .stopped || state == .needsStreams || state == .error {
+        let needsFullRestart = !wasEnabled
+            || oldChannel != newPref.channel
+            || oldMode != newPref.streamMode
+            || oldSmart != newPref.exposeSmartDetectSensors
+            || state == .stopped
+            || state == .needsStreams
+            || state == .error
+
+        if needsFullRestart {
             await stop()
             await start()
         }
@@ -193,6 +263,9 @@ public actor ProtectCameraWorker {
         guard preference.isEnabled,
               let (_, rawURL) = selectStream(preference: preference.channel)
         else { return }
+        if preference.streamMode == .onDemand && activeLiveViewers == 0 {
+            return
+        }
 
         state = .reconnecting
         rtspClient?.stop()
@@ -206,20 +279,106 @@ public actor ProtectCameraWorker {
         }
     }
 
+    /// Invoked by `HAPLiveStreamManager` whenever Apple Home opens or closes Live View on this camera.
+    public func handleLiveStreamActiveChanged(_ viewerCount: Int) async {
+        activeLiveViewers = max(0, viewerCount)
+        guard preference.isEnabled, preference.streamMode == .onDemand else { return }
+
+        if activeLiveViewers > 0 {
+            idleDisconnectTask?.cancel()
+            idleDisconnectTask = nil
+            if rtspClient == nil, let rawURL = activeRawURL ?? selectStream(preference: preference.channel)?.1 {
+                state = .starting
+                do {
+                    try await connectRTSP(rawURL: rawURL)
+                    state = .streaming
+                    lastError = nil
+                    startWatchdog(rawURL: rawURL)
+                } catch {
+                    await context.log(.warning, "On-demand RTSPS start failed for '\(camera.name)': \(error.localizedDescription)")
+                    lastError = error.localizedDescription
+                    state = .error
+                }
+            }
+        } else {
+            // Keep stream warm briefly in case user re-opens Live View within 20s, then disconnect to save CPU.
+            idleDisconnectTask?.cancel()
+            idleDisconnectTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(20))
+                guard !Task.isCancelled, let self else { return }
+                await self.disconnectOnDemandIfIdle()
+            }
+        }
+    }
+
+    private func disconnectOnDemandIfIdle() async {
+        guard preference.streamMode == .onDemand, activeLiveViewers == 0 else { return }
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        await rtspClient?.stopGracefully()
+        rtspClient = nil
+        if preference.isEnabled {
+            state = .standby
+        }
+    }
+
     public func handleProtectEvent(_ event: ProtectEvent) async {
         switch event {
         case .motionChanged(_, let active, let ts):
             isMotionActive = active
             if active { lastMotionAt = ts }
             await cameraHandle?.setMotionDetected(active)
+            if !active && !activeSmartDetections.isEmpty {
+                await clearAllSmartDetections()
+            }
 
         case .doorbellRing(_, let ts):
             lastMotionAt = ts
             await cameraHandle?.triggerDoorbellRing()
 
+        case .smartDetection(_, let types, let ts):
+            lastMotionAt = ts
+            let normalized = types.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            let enabledTypes = Set(resolvedSmartDetectSensorTypes())
+            for kind in normalized where enabledTypes.contains(kind) {
+                activeSmartDetections.insert(kind)
+                await cameraHandle?.setSmartDetection(kind, isActive: true)
+                smartDetectResetTasks[kind]?.cancel()
+                smartDetectResetTasks[kind] = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(15))
+                    guard !Task.isCancelled, let self else { return }
+                    await self.clearSmartDetection(kind)
+                }
+            }
+
         default:
             break
         }
+    }
+
+    private func clearSmartDetection(_ kind: String) async {
+        smartDetectResetTasks.removeValue(forKey: kind)
+        guard activeSmartDetections.remove(kind) != nil else { return }
+        await cameraHandle?.setSmartDetection(kind, isActive: false)
+    }
+
+    private func clearAllSmartDetections() async {
+        for task in smartDetectResetTasks.values {
+            task.cancel()
+        }
+        smartDetectResetTasks.removeAll()
+        let active = activeSmartDetections
+        activeSmartDetections.removeAll()
+        for kind in active {
+            await cameraHandle?.setSmartDetection(kind, isActive: false)
+        }
+    }
+
+    private func resolvedSmartDetectSensorTypes() -> [String] {
+        guard preference.exposeSmartDetectSensors else { return [] }
+        let camTypes = (camera.featureFlags?.smartDetectTypes ?? []).map { $0.lowercased() }
+        let matched = Self.supportedHomeKitSmartTypes.filter { camTypes.contains($0) }
+        return matched.isEmpty ? Self.supportedHomeKitSmartTypes : matched
     }
 
     /// Produces a generic `PluginDeviceSummary` rendered automatically by the Atrium Dashboard.
@@ -242,6 +401,9 @@ public actor ProtectCameraWorker {
         if isMotionActive {
             metrics["Motion"] = "Active"
         }
+        if !activeSmartDetections.isEmpty {
+            metrics["AI"] = activeSmartDetections.sorted().map { $0.capitalized }.joined(separator: ", ")
+        }
 
         var controls: [PluginDeviceControl] = [
             .toggle(
@@ -261,6 +423,23 @@ public actor ProtectCameraWorker {
                 actionID: "setCameraChannel",
                 payloadKey: "channel"
             ),
+            .picker(
+                id: "mode-\(camera.id)",
+                label: "Stream",
+                selection: preference.streamMode.rawValue,
+                options: ProtectStreamMode.allCases.map {
+                    ConfigSelectOption(value: $0.rawValue, label: $0.label)
+                },
+                actionID: "setCameraStreamMode",
+                payloadKey: "streamMode"
+            ),
+            .toggle(
+                id: "smart-\(camera.id)",
+                label: "Smart AI Sensors",
+                isOn: preference.exposeSmartDetectSensors,
+                actionID: "setCameraSmartSensors",
+                payloadKey: "enabled"
+            ),
         ]
 
         if availableStreams.availableStreams.isEmpty {
@@ -278,6 +457,8 @@ public actor ProtectCameraWorker {
         var tags: [String] = [camera.model]
         if camera.isDoorbell { tags.append("Doorbell") }
         if hasSpeaker { tags.append("2-Way Audio") }
+        if preference.streamMode == .onDemand { tags.append("On-Demand") }
+        if preference.exposeSmartDetectSensors { tags.append("Smart AI") }
         if !camera.isConnected { tags.append("Offline in Protect") }
 
         return PluginDeviceSummary(
@@ -286,7 +467,7 @@ public actor ProtectCameraWorker {
             subtitle: tags.joined(separator: " • "),
             iconSymbol: camera.isDoorbell ? "bell.and.waves.left.and.right" : "video",
             statusLabel: state.label,
-            isHealthy: state == .streaming || state == .disabled,
+            isHealthy: state == .streaming || state == .standby || state == .disabled,
             isExposedToHomeKit: cameraHandle != nil,
             metrics: metrics,
             controls: controls,
@@ -314,6 +495,7 @@ public actor ProtectCameraWorker {
 
         let camID = camera.id
         let pClient = protectClient
+        let localRingBuffer = ringBuffer
 
         let talkbackBuilder: (@Sendable () async throws -> CameraTalkbackEndpoint)?
         if hasSpeaker {
@@ -344,7 +526,7 @@ public actor ProtectCameraWorker {
             firmwareRevision: "1.0.0",
             isDoorbell: camera.isDoorbell,
             hasSpeaker: hasSpeaker,
-            enableHKSV: true,
+            enableHKSV: preference.streamMode == .alwaysOn,
             nativeWidth: width,
             nativeHeight: height,
             maxFPS: 30,
@@ -353,9 +535,19 @@ public actor ProtectCameraWorker {
             standalonePort: nil,
             ringBuffer: ringBuffer,
             fetchSnapshot: {
-                try await pClient.fetchSnapshot(cameraID: camID, highQuality: false)
+                if let keyframeJPEG = await H264KeyframeSnapshotDecoder.decodeLatestKeyframeJPEG(
+                    from: localRingBuffer,
+                    maxAgeSeconds: 15.0
+                ) {
+                    return keyframeJPEG
+                }
+                return try await pClient.fetchSnapshot(cameraID: camID, highQuality: false)
             },
-            createTalkbackEndpoint: talkbackBuilder
+            createTalkbackEndpoint: talkbackBuilder,
+            smartDetectSensorTypes: resolvedSmartDetectSensorTypes(),
+            onLiveStreamActiveChanged: { [weak self] count in
+                await self?.handleLiveStreamActiveChanged(count)
+            }
         )
 
         self.cameraHandle = try await context.registerCameraAccessory(descriptor)

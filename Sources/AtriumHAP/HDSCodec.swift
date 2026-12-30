@@ -509,6 +509,13 @@ public struct HDSFrameBuffer: Sendable {
         let header = Data(buffer[s..<(s + 4)])
         let bodyAndTag = Data(buffer[(s + 4)..<(s + totalNeeded)])
         buffer.removeFirst(totalNeeded)
+        if buffer.isEmpty {
+            if buffer.startIndex > 0 {
+                buffer = Data()
+            }
+        } else if buffer.startIndex >= 65_536 {
+            buffer = Data(buffer)
+        }
         return HDSFrameCodec.RawFrame(payloadType: payloadType, header: header, ciphertextAndTag: bodyAndTag)
     }
 }

@@ -139,6 +139,16 @@ public struct RTSPStreamFramer: Sendable {
             )
         }
 
+        // Reclaim consumed prefix storage: Foundation.Data.removeFirst advances startIndex
+        // without releasing leading bytes, which otherwise causes unbounded buffer growth on continuous streams.
+        if buffer.isEmpty {
+            if buffer.startIndex > 0 {
+                buffer = Data()
+            }
+        } else if buffer.startIndex >= 65_536 {
+            buffer = Data(buffer)
+        }
+
         return events
     }
 

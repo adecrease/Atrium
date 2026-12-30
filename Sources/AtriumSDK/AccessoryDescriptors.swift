@@ -602,6 +602,12 @@ public struct CameraAccessoryDescriptor: Sendable {
     public let ringBuffer: GOPRingBuffer
     public let fetchSnapshot: @Sendable () async throws -> Data
     public let createTalkbackEndpoint: (@Sendable () async throws -> CameraTalkbackEndpoint)?
+    /// Optional AI smart-detection motion sensor types (e.g. `["person", "vehicle", "animal", "package"]`)
+    /// exposed as additional HomeKit `MotionSensor` services on this standalone camera accessory.
+    public let smartDetectSensorTypes: [String]
+    /// Optional callback fired whenever the active Apple Home Live View viewer count changes (e.g. `0 -> 1` or `1 -> 0`),
+    /// enabling on-demand RTSPS ingest for low-CPU non-HKSV cameras.
+    public let onLiveStreamActiveChanged: (@Sendable (Int) async -> Void)?
 
     public init(
         id: String,
@@ -621,7 +627,9 @@ public struct CameraAccessoryDescriptor: Sendable {
         standalonePort: UInt16? = nil,
         ringBuffer: GOPRingBuffer,
         fetchSnapshot: @escaping @Sendable () async throws -> Data,
-        createTalkbackEndpoint: (@Sendable () async throws -> CameraTalkbackEndpoint)? = nil
+        createTalkbackEndpoint: (@Sendable () async throws -> CameraTalkbackEndpoint)? = nil,
+        smartDetectSensorTypes: [String] = [],
+        onLiveStreamActiveChanged: (@Sendable (Int) async -> Void)? = nil
     ) {
         self.id = id
         self.name = name
@@ -641,12 +649,19 @@ public struct CameraAccessoryDescriptor: Sendable {
         self.ringBuffer = ringBuffer
         self.fetchSnapshot = fetchSnapshot
         self.createTalkbackEndpoint = createTalkbackEndpoint
+        self.smartDetectSensorTypes = smartDetectSensorTypes
+        self.onLiveStreamActiveChanged = onLiveStreamActiveChanged
     }
 }
 
-/// Handle returned when a plugin registers a camera accessory, enabling real-time motion/doorbell pushes.
+/// Handle returned when a plugin registers a camera accessory, enabling real-time motion/doorbell/smart-detection pushes.
 public protocol CameraAccessoryHandle: Sendable {
     var accessoryID: String { get }
     func setMotionDetected(_ isActive: Bool) async
     func triggerDoorbellRing() async
+    func setSmartDetection(_ type: String, isActive: Bool) async
+}
+
+public extension CameraAccessoryHandle {
+    func setSmartDetection(_ type: String, isActive: Bool) async {}
 }

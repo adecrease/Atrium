@@ -53,6 +53,7 @@ public actor HAPLiveStreamManager {
 
     private let ringBuffer: GOPRingBuffer
     private let talkbackProvider: TalkbackProvider?
+    private let onActiveStreamCountChanged: (@Sendable (Int) async -> Void)?
     private let queue = DispatchQueue(label: "dev.atrium.hap.srtp")
     private weak var server: HAPServer?
 
@@ -63,10 +64,12 @@ public actor HAPLiveStreamManager {
 
     public init(
         ringBuffer: GOPRingBuffer,
-        talkbackProvider: TalkbackProvider? = nil
+        talkbackProvider: TalkbackProvider? = nil,
+        onActiveStreamCountChanged: (@Sendable (Int) async -> Void)? = nil
     ) {
         self.ringBuffer = ringBuffer
         self.talkbackProvider = talkbackProvider
+        self.onActiveStreamCountChanged = onActiveStreamCountChanged
     }
 
     /// Attaches all `CameraRTPStreamManagement` write handlers, `Microphone`, and optional `Speaker`
@@ -126,6 +129,9 @@ public actor HAPLiveStreamManager {
             session.videoConnection.cancel()
             session.audioConnection.cancel()
             await updateSlotStatus(session.slot, status: .available)
+        }
+        if !active.isEmpty {
+            await onActiveStreamCountChanged?(0)
         }
     }
 
@@ -224,6 +230,9 @@ public actor HAPLiveStreamManager {
         }
 
         await updateSlotStatus(slot, status: .inUse)
+
+        // Notify camera owner before subscribing so on-demand RTSPS ingest can connect immediately.
+        await onActiveStreamCountChanged?(activeBySessionID.count + 1)
 
         let videoPT = selected.video?.payloadType ?? 99
         let videoMTU = Int(selected.video?.maxMTU ?? 1378)
@@ -409,6 +418,7 @@ public actor HAPLiveStreamManager {
             active.videoConnection.cancel()
             active.audioConnection.cancel()
             await updateSlotStatus(active.slot, status: .available)
+            await onActiveStreamCountChanged?(activeBySessionID.count)
         } else {
             await updateSlotStatus(fallbackSlot, status: .available)
         }
@@ -419,6 +429,7 @@ public actor HAPLiveStreamManager {
         active.videoConnection.cancel()
         active.audioConnection.cancel()
         await updateSlotStatus(slot, status: .available)
+        await onActiveStreamCountChanged?(activeBySessionID.count)
     }
 
     private func updateSlotStatus(_ slot: HAPCameraStreamSlot, status: HAPStreamingStatus) async {

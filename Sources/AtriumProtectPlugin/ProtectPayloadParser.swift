@@ -75,7 +75,7 @@ public enum ProtectPayloadParser {
             guard let cameraID else { return [] }
             var events: [ProtectEvent] = []
             let types = item.smartDetectTypes ?? []
-            if !types.isEmpty && action == "add" {
+            if !types.isEmpty && (action == "add" || (action == "update" && item.end == nil)) {
                 events.append(.smartDetection(cameraID: cameraID, types: types, timestamp: timestamp))
             }
             // Treat ongoing smart detections as motion activity so HKSV triggers promptly even if

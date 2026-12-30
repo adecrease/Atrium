@@ -133,6 +133,12 @@ public final class ManagedCameraHandle: CameraAccessoryHandle, @unchecked Sendab
         guard let doorbellID = handles.doorbellID else { return }
         await server.updateCharacteristic(doorbellID, value: .int(0), forceNotify: true)
     }
+
+    public func setSmartDetection(_ type: String, isActive: Bool) async {
+        let key = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let cid = handles.smartDetectMotionIDs[key] else { return }
+        await server.updateCharacteristic(cid, value: .bool(isActive))
+    }
 }
 
 /// Manages all HAP-IP servers across Atrium:
@@ -511,6 +517,7 @@ public actor HAPBridgeManager {
         let compositeKey = "\(pluginID):\(descriptor.id)"
         let bridgeID = "camera-\(pluginID)-\(descriptor.id)"
 
+        let wasReplacingExisting = servers[bridgeID] != nil
         if let existing = servers.removeValue(forKey: bridgeID) {
             await existing.hksvController?.stop()
             await existing.liveStreamManager?.stopAllStreams()
@@ -533,11 +540,16 @@ public actor HAPBridgeManager {
             includeDoorbell: descriptor.isDoorbell,
             includeSpeaker: descriptor.hasSpeaker,
             enableHKSV: descriptor.enableHKSV,
-            audioSampleRateHz: descriptor.audioSampleRateHz
+            audioSampleRateHz: descriptor.audioSampleRateHz,
+            smartDetectSensorTypes: descriptor.smartDetectSensorTypes
         )
 
         let fetchSnap = descriptor.fetchSnapshot
-        let snapshotProvider = HAPSnapshotProvider(cacheTTLSeconds: 2.0) {
+        let snapshotProvider = HAPSnapshotProvider(
+            cacheTTLSeconds: 5.0,
+            staleWhileRevalidateSeconds: 45.0,
+            staleFallbackSeconds: 180.0
+        ) {
             try await fetchSnap()
         }
 
@@ -568,7 +580,11 @@ public actor HAPBridgeManager {
             talkbackProvider = nil
         }
 
-        let liveMgr = HAPLiveStreamManager(ringBuffer: descriptor.ringBuffer, talkbackProvider: talkbackProvider)
+        let liveMgr = HAPLiveStreamManager(
+            ringBuffer: descriptor.ringBuffer,
+            talkbackProvider: talkbackProvider,
+            onActiveStreamCountChanged: descriptor.onLiveStreamActiveChanged
+        )
         await liveMgr.attach(to: server, handles: built)
 
         var hksv: HKSVRecordingController?
@@ -579,6 +595,9 @@ public actor HAPBridgeManager {
         }
 
         _ = try await server.start()
+        if wasReplacingExisting {
+            _ = try? await server.bumpConfigurationNumberAndRefreshBonjour()
+        }
 
         servers[bridgeID] = ManagedServer(
             id: bridgeID,
@@ -596,6 +615,9 @@ public actor HAPBridgeManager {
         ]
         if let dbID = built.doorbellID {
             charMap["doorbell:\(CharacteristicKind.programmableSwitchEvent.canonicalName)"] = dbID
+        }
+        for (smartType, smartCID) in built.smartDetectMotionIDs {
+            charMap["smart-\(smartType):\(CharacteristicKind.motionDetected.canonicalName)"] = smartCID
         }
 
         accessories[compositeKey] = RegisteredAccessoryRecord(
@@ -967,15 +989,49 @@ public actor HAPBridgeManager {
                 )
             } else {
                 // Standalone camera accessory
-                var chStates: [ExposedAccessorySnapshot.CharacteristicState] = []
+                var camServices: [ExposedAccessorySnapshot.ServiceState] = []
                 if let motionCID = record.characteristicMap["motion:\(CharacteristicKind.motionDetected.canonicalName)"],
                    let hapVal = await managed.server.database.value(for: motionCID)
                 {
-                    chStates.append(
-                        ExposedAccessorySnapshot.CharacteristicState(
-                            kind: .motionDetected,
-                            value: SDKToHAPMapper.sdkValue(hapVal),
-                            isWritable: false
+                    camServices.append(
+                        ExposedAccessorySnapshot.ServiceState(
+                            id: "motion",
+                            kind: .motionSensor,
+                            displayName: "Motion Sensor",
+                            characteristics: [
+                                ExposedAccessorySnapshot.CharacteristicState(
+                                    kind: .motionDetected,
+                                    value: SDKToHAPMapper.sdkValue(hapVal),
+                                    isWritable: false
+                                ),
+                            ]
+                        )
+                    )
+                }
+                let smartKeys = record.characteristicMap.keys
+                    .filter { $0.hasPrefix("smart-") }
+                    .sorted()
+                for key in smartKeys {
+                    guard let cid = record.characteristicMap[key],
+                          let hapVal = await managed.server.database.value(for: cid)
+                    else { continue }
+                    let rawType = key
+                        .replacingOccurrences(of: "smart-", with: "")
+                        .components(separatedBy: ":")
+                        .first ?? "smart"
+                    let label = rawType.prefix(1).uppercased() + rawType.dropFirst()
+                    camServices.append(
+                        ExposedAccessorySnapshot.ServiceState(
+                            id: "smart-\(rawType)",
+                            kind: .motionSensor,
+                            displayName: "\(label) Detection",
+                            characteristics: [
+                                ExposedAccessorySnapshot.CharacteristicState(
+                                    kind: .motionDetected,
+                                    value: SDKToHAPMapper.sdkValue(hapVal),
+                                    isWritable: false
+                                ),
+                            ]
                         )
                     )
                 }
@@ -991,14 +1047,7 @@ public actor HAPBridgeManager {
                         bridgeID: record.bridgeID,
                         bridgeName: bridgeName,
                         isCamera: true,
-                        services: [
-                            ExposedAccessorySnapshot.ServiceState(
-                                id: "motion",
-                                kind: .motionSensor,
-                                displayName: "Motion Sensor",
-                                characteristics: chStates
-                            ),
-                        ]
+                        services: camServices
                     )
                 )
             }

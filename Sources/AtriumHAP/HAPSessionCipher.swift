@@ -92,6 +92,14 @@ public struct HAPSessionCipher: Sendable {
             plaintextOut.append(plain)
         }
 
+        if receiveBuffer.isEmpty {
+            if receiveBuffer.startIndex > 0 {
+                receiveBuffer = Data()
+            }
+        } else if receiveBuffer.startIndex >= 65_536 {
+            receiveBuffer = Data(receiveBuffer)
+        }
+
         return plaintextOut
     }
 }

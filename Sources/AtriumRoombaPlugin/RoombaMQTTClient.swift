@@ -140,6 +140,13 @@ public enum RoombaMQTTCodec {
         guard bytes.count >= totalLen else { return nil }
         let body = Array(bytes[idx..<totalLen])
         buffer.removeFirst(totalLen)
+        if buffer.isEmpty {
+            if buffer.startIndex > 0 {
+                buffer = Data()
+            }
+        } else if buffer.startIndex >= 65_536 {
+            buffer = Data(buffer)
+        }
 
         switch packetType {
         case 2: // CONNACK

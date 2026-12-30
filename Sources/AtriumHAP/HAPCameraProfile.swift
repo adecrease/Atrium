@@ -42,6 +42,7 @@ public struct HAPCameraAccessoryHandles: Sendable {
     public let motionID: HAPCharacteristicID
     public let doorbellID: HAPCharacteristicID?
     public let hksv: HAPCameraHKSVHandles?
+    public let smartDetectMotionIDs: [String: HAPCharacteristicID]
 }
 
 public extension HAPAccessoryDatabase {
@@ -63,7 +64,8 @@ public extension HAPAccessoryDatabase {
         includeDoorbell: Bool = false,
         includeSpeaker: Bool = false,
         enableHKSV: Bool = true,
-        audioSampleRateHz: Int? = nil
+        audioSampleRateHz: Int? = nil,
+        smartDetectSensorTypes: [String] = []
     ) -> HAPCameraAccessoryHandles {
         var nextIID = 1
         func allocIID() -> Int {
@@ -287,6 +289,29 @@ public extension HAPAccessoryDatabase {
             }
         }
 
+        // Optional AI Smart Detection MotionSensor services (appended last so existing IIDs never shift).
+        var smartDetectIDs: [String: HAPCharacteristicID] = [:]
+        var seenTypes: Set<String> = []
+        for rawType in smartDetectSensorTypes {
+            let key = rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, seenTypes.insert(key).inserted else { continue }
+            let svcIID = allocIID()
+            let nameIID = allocIID()
+            let detIID = allocIID()
+            let label = key.prefix(1).uppercased() + key.dropFirst()
+            services.append(
+                HAPService(
+                    iid: svcIID,
+                    type: HAPUUID.motionSensor,
+                    characteristics: [
+                        HAPCharacteristic(iid: nameIID, type: HAPUUID.name, perms: [.pairedRead], format: .string, value: .string("\(name) \(label)"), maxLen: 64),
+                        HAPCharacteristic(iid: detIID, type: HAPUUID.motionDetected, perms: [.pairedRead, .events], format: .bool, value: .bool(false)),
+                    ]
+                )
+            )
+            smartDetectIDs[key] = HAPCharacteristicID(aid: 1, iid: detIID)
+        }
+
         let accessory = HAPAccessory(aid: 1, services: services)
         return HAPCameraAccessoryHandles(
             database: HAPAccessoryDatabase(accessories: [accessory]),
@@ -296,7 +321,8 @@ public extension HAPAccessoryDatabase {
             speakerVolumeID: speakerVolumeCharID,
             motionID: HAPCharacteristicID(aid: 1, iid: motionCharIID),
             doorbellID: doorbellCharID,
-            hksv: hksvHandles
+            hksv: hksvHandles,
+            smartDetectMotionIDs: smartDetectIDs
         )
     }
 }

@@ -141,4 +141,76 @@ struct HAPCameraProfileTests {
         #expect(resp2.statusCode == 200)
         #expect(counter.count == 1)
     }
+
+    @Test("HAPSnapshotProvider coalesces concurrent fetches and falls back to stale cache on error")
+    func snapshotProviderCoalescesAndFallsBackOnError() async throws {
+        actor FetchState {
+            var count = 0
+            var shouldFail = false
+            func next() async throws -> Data {
+                count += 1
+                try await Task.sleep(for: .milliseconds(40))
+                if shouldFail {
+                    throw NSError(domain: "test", code: 503)
+                }
+                return Data([0xFF, 0xD8, 0xFF, 0xE0, UInt8(count & 0xFF), 0xFF, 0xD9])
+            }
+            func setFail(_ fail: Bool) { shouldFail = fail }
+        }
+        let state = FetchState()
+        let provider = HAPSnapshotProvider(
+            cacheTTLSeconds: 0.05,
+            staleWhileRevalidateSeconds: 0.0,
+            staleFallbackSeconds: 30.0
+        ) {
+            try await state.next()
+        }
+
+        // Fire 4 concurrent fetches on an empty cache -> must coalesce into 1 upstream call
+        async let a = provider.fetchJPEG()
+        async let b = provider.fetchJPEG()
+        async let c = provider.fetchJPEG()
+        async let d = provider.fetchJPEG()
+        let results = try await [a, b, c, d]
+        #expect(Set(results).count == 1)
+        #expect(await state.count == 1)
+
+        // Expire fresh TTL and force upstream error -> must serve stale cached JPEG instead of failing
+        try await Task.sleep(for: .milliseconds(80))
+        await state.setFail(true)
+        let fallback = try await provider.fetchJPEG()
+        #expect(fallback == results[0])
+        #expect(await state.count == 2)
+    }
+
+    @Test("Smart detection motion sensors append cleanly without shifting existing camera IIDs")
+    func smartDetectionSensorsPreserveExistingIIDs() {
+        let profile = HAPCameraStreamingProfile.forNativeResolution(width: 1920, height: 1080)
+        let base = HAPAccessoryDatabase.makeStandaloneCameraAccessory(
+            name: "Front Door",
+            model: "UVC G4 Doorbell",
+            serialNumber: "SN-1",
+            streamingProfile: profile,
+            includeDoorbell: true,
+            includeSpeaker: true,
+            enableHKSV: true
+        )
+        let withSmart = HAPAccessoryDatabase.makeStandaloneCameraAccessory(
+            name: "Front Door",
+            model: "UVC G4 Doorbell",
+            serialNumber: "SN-1",
+            streamingProfile: profile,
+            includeDoorbell: true,
+            includeSpeaker: true,
+            enableHKSV: true,
+            smartDetectSensorTypes: ["person", "package", "vehicle"]
+        )
+
+        #expect(withSmart.motionID == base.motionID)
+        #expect(withSmart.doorbellID == base.doorbellID)
+        #expect(withSmart.microphoneMuteID == base.microphoneMuteID)
+        #expect(withSmart.speakerMuteID == base.speakerMuteID)
+        #expect(withSmart.streamSlots == base.streamSlots)
+        #expect(withSmart.smartDetectMotionIDs.keys.sorted() == ["package", "person", "vehicle"])
+    }
 }

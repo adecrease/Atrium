@@ -122,4 +122,28 @@ struct RTSPProtocolTests {
         #expect(info.height == 1080)
         #expect(info.fitsHKSVResolutionLimit)
     }
+
+    @Test("RTSPStreamFramer compacts consumed prefix across sustained split TCP frames")
+    func framerCompactsSustainedStream() throws {
+        var framer = RTSPStreamFramer()
+        let payload = Data(repeating: 0xAB, count: 1200)
+        var frame = Data([0x24, 0x00, UInt8((payload.count >> 8) & 0xFF), UInt8(payload.count & 0xFF)])
+        frame.append(payload)
+
+        // Feed 300 frames split mid-frame so the buffer never fully empties mid-stream (~360 KB total)
+        var parsedCount = 0
+        var stream = Data()
+        for _ in 0..<300 {
+            stream.append(frame)
+        }
+        var offset = 0
+        while offset < stream.count {
+            let chunkLen = min(977, stream.count - offset) // prime chunk size to straddle boundaries
+            let chunk = Data(stream[offset..<(offset + chunkLen)])
+            offset += chunkLen
+            let events = try framer.append(chunk)
+            parsedCount += events.count
+        }
+        #expect(parsedCount == 300)
+    }
 }

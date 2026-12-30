@@ -73,6 +73,7 @@ public actor GOPRingBuffer {
     private var totalMediaBytes: UInt64 = 0
     private var firstVideoPTS: Double?
     private var lastVideoPTS: Double?
+    private var lastKeyframeReceivedAt: Date?
     private var keyframeTimestamps: [Double] = []
 
     // Active live subscribers
@@ -109,6 +110,7 @@ public actor GOPRingBuffer {
 
             if isKeyframe {
                 totalKeyframes += 1
+                lastKeyframeReceivedAt = Date()
                 keyframeTimestamps.append(ptsSec)
                 if keyframeTimestamps.count > 16 {
                     keyframeTimestamps.removeFirst()
@@ -149,6 +151,18 @@ public actor GOPRingBuffer {
         for continuation in subscribers.values {
             continuation.yield(unit)
         }
+    }
+
+    /// Returns the most recent IDR keyframe together with the active track config (SPS/PPS) and arrival timestamp.
+    public func latestKeyframe() -> (track: MediaTrackConfig, keyframe: EncodedAccessUnit, receivedAt: Date)? {
+        guard let track = trackConfig,
+              let receivedAt = lastKeyframeReceivedAt,
+              let latestUnit = gops.last?.units.first,
+              latestUnit.isVideoKeyframe
+        else {
+            return nil
+        }
+        return (track, latestUnit, receivedAt)
     }
 
     /// Returns a snapshot of currently buffered access units starting from a keyframe boundary.

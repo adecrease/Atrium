@@ -150,6 +150,35 @@ public actor AtriumProtectPlugin: AtriumPlugin {
             await publishDeviceSummaries(context: context)
             return .success("Set \(pref.displayName) channel to \(channel.label).")
 
+        case "setCameraStreamMode":
+            guard let cameraID = payload["deviceId"]?.stringValue ?? payload["cameraId"]?.stringValue,
+                  let rawMode = payload["streamMode"]?.stringValue,
+                  let mode = ProtectStreamMode(rawValue: rawMode),
+                  let worker = workers[cameraID]
+            else {
+                return .failure("Missing deviceId or valid streamMode.")
+            }
+            var pref = loadCameraPreference(cameraID: cameraID, fallbackName: worker.camera.name)
+            pref.streamMode = mode
+            try await saveCameraPreference(pref, cameraID: cameraID, context: context)
+            await worker.applyPreference(pref)
+            await publishDeviceSummaries(context: context)
+            return .success("Set \(pref.displayName) stream mode to \(mode.label).")
+
+        case "setCameraSmartSensors":
+            guard let cameraID = payload["deviceId"]?.stringValue ?? payload["cameraId"]?.stringValue,
+                  let enabled = payload["enabled"]?.boolValue,
+                  let worker = workers[cameraID]
+            else {
+                return .failure("Missing deviceId or enabled flag.")
+            }
+            var pref = loadCameraPreference(cameraID: cameraID, fallbackName: worker.camera.name)
+            pref.exposeSmartDetectSensors = enabled
+            try await saveCameraPreference(pref, cameraID: cameraID, context: context)
+            await worker.applyPreference(pref)
+            await publishDeviceSummaries(context: context)
+            return .success("\(enabled ? "Enabled" : "Disabled") Smart AI sensors on \(pref.displayName).")
+
         case "enableRTSPSStreams":
             guard let cameraID = payload["deviceId"]?.stringValue ?? payload["cameraId"]?.stringValue,
                   let protectClient,

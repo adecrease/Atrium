@@ -185,6 +185,14 @@ public struct HAPHTTPRequestParser: Sendable {
             )
         }
 
+        if buffer.isEmpty {
+            if buffer.startIndex > 0 {
+                buffer = Data()
+            }
+        } else if buffer.startIndex >= 65_536 {
+            buffer = Data(buffer)
+        }
+
         return requests
     }
 
