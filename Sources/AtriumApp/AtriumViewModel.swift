@@ -239,6 +239,17 @@ final class AtriumViewModel {
         }
     }
 
+    func setPreventSystemSleep(_ enabled: Bool) {
+        Task {
+            do {
+                try await engine.setPreventSystemSleep(enabled)
+                await refreshSnapshot()
+            } catch {
+                showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
     // MARK: - Backup & Restore
 
     func exportBackup(includeSecrets: Bool) {

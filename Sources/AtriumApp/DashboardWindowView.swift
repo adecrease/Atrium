@@ -1373,6 +1373,19 @@ private struct SettingsTab: View {
                     )
                 )
 
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        "Prevent Mac from sleeping while running",
+                        isOn: Binding(
+                            get: { viewModel.snapshot.preventSystemSleep },
+                            set: { viewModel.setPreventSystemSleep($0) }
+                        )
+                    )
+                    Text("Keeps HomeKit/Matter bridges and remote access reachable 24/7. Your display can still sleep normally.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 LabeledContent("Install Location") {
                     HStack(spacing: 6) {
                         Image(systemName: viewModel.isInstalledInApplications ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")

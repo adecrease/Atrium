@@ -26,6 +26,7 @@ public struct AtriumEngineSnapshot: Sendable, Equatable {
     public let hubName: String
     public let mainBridgePort: UInt16?
     public let temperatureUnit: TemperatureDisplayUnit
+    public let preventSystemSleep: Bool
     public let isRunning: Bool
     public let plugins: [PluginRuntimeSnapshot]
     public let bridges: [BridgeRuntimeSnapshot]
@@ -45,6 +46,7 @@ public struct AtriumEngineSnapshot: Sendable, Equatable {
         hubName: "Atrium Hub",
         mainBridgePort: nil,
         temperatureUnit: .fahrenheit,
+        preventSystemSleep: true,
         isRunning: false,
         plugins: [],
         bridges: [],
@@ -282,7 +284,6 @@ public actor AtriumEngine {
         isRunning = true
 
         try? paths.ensureBaseDirectories()
-        beginAppNapAssertion()
         startNetworkMonitor()
 
         do {
@@ -291,6 +292,8 @@ public actor AtriumEngine {
             await logHub.log(source: "core", level: .error, message: "Failed to load config: \(error.localizedDescription)")
             config = .default
         }
+
+        beginAppNapAssertion()
 
         do {
             try await bridgeManager.startMainBridge(hubName: config.hubName, port: config.mainBridgePort)
@@ -437,6 +440,24 @@ public actor AtriumEngine {
         guard config.temperatureUnit != unit else { return }
         config.temperatureUnit = unit
         try await configStore.save(config)
+    }
+
+    /// Enables or disables preventing macOS idle system sleep while Atrium is running, persists `config.json`,
+    /// and updates the active power assertion immediately without restarting the hub.
+    public func setPreventSystemSleep(_ enabled: Bool) async throws {
+        guard config.preventSystemSleep != enabled else { return }
+        config.preventSystemSleep = enabled
+        try await configStore.save(config)
+        if isRunning {
+            refreshPowerAssertion()
+        }
+        await logHub.log(
+            source: "core",
+            level: .info,
+            message: enabled
+                ? "Prevent Mac from sleeping enabled (holding idle system sleep assertion)"
+                : "Prevent Mac from sleeping disabled (allowing macOS idle sleep)"
+        )
     }
 
     /// Updates Main Bridge display name and/or optional fixed TCP port (`nil` = automatic ephemeral port).
@@ -588,6 +609,7 @@ public actor AtriumEngine {
             hubName: config.hubName,
             mainBridgePort: config.mainBridgePort,
             temperatureUnit: config.temperatureUnit,
+            preventSystemSleep: config.preventSystemSleep,
             isRunning: isRunning,
             plugins: pluginSnaps,
             bridges: bridges,
@@ -749,10 +771,21 @@ public actor AtriumEngine {
 
     private func beginAppNapAssertion() {
         guard appNapActivity == nil else { return }
+        let options: ProcessInfo.ActivityOptions = config.preventSystemSleep
+            ? [.idleSystemSleepDisabled, .userInitiated, .latencyCritical]
+            : [.userInitiatedAllowingIdleSystemSleep, .latencyCritical]
+        let reason = config.preventSystemSleep
+            ? "Atrium HomeKit/Matter hub (prevent idle system sleep)"
+            : "Atrium HomeKit hub and plugin runtime"
         appNapActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Atrium HomeKit hub and plugin runtime"
+            options: options,
+            reason: reason
         )
+    }
+
+    private func refreshPowerAssertion() {
+        endAppNapAssertion()
+        beginAppNapAssertion()
     }
 
     private func endAppNapAssertion() {

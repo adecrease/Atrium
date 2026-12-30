@@ -385,4 +385,41 @@ struct AtriumEngineTests {
 
         await engine.stop()
     }
+
+    @Test("Prevent system sleep defaults to true, decodes legacy config, and persists live changes")
+    func preventSystemSleepConfigAndToggle() async throws {
+        // Legacy config JSON without preventSystemSleep should default to true
+        let legacyJSON = #"{"schemaVersion": 1, "hubName": "Legacy Hub", "plugins": {}}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(AtriumConfig.self, from: legacyJSON)
+        #expect(decodedLegacy.preventSystemSleep == true)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("atrium-sleep-cfg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let paths = AtriumPaths(baseDirectory: tmpDir)
+        let engine = AtriumEngine(
+            paths: paths,
+            secretStore: InMemorySecretStore(),
+            advertiseBonjour: false,
+            useInMemoryPairingStores: true
+        )
+
+        await engine.start()
+        let snap1 = await engine.snapshot()
+        #expect(snap1.preventSystemSleep == true)
+
+        try await engine.setPreventSystemSleep(false)
+        let snap2 = await engine.snapshot()
+        #expect(snap2.preventSystemSleep == false)
+
+        let persisted = try await ConfigStore(fileURL: paths.configFileURL).load()
+        #expect(persisted.preventSystemSleep == false)
+
+        try await engine.setPreventSystemSleep(true)
+        let snap3 = await engine.snapshot()
+        #expect(snap3.preventSystemSleep == true)
+
+        await engine.stop()
+    }
 }

@@ -95,6 +95,9 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
     public var mainBridgePort: UInt16?
     /// Preferred temperature unit for displaying and adjusting temperatures in Atrium's UI.
     public var temperatureUnit: TemperatureDisplayUnit
+    /// When true, Atrium holds a macOS `PreventUserIdleSystemSleep` assertion while running so
+    /// HomeKit/Matter bridges and remote access stay reachable (display sleep is still allowed).
+    public var preventSystemSleep: Bool
     /// Per-plugin configuration keyed by `plugin.manifest.id`.
     public var plugins: [String: PluginInstanceConfig]
 
@@ -103,12 +106,14 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
         hubName: String = "Atrium Hub",
         mainBridgePort: UInt16? = nil,
         temperatureUnit: TemperatureDisplayUnit = .fahrenheit,
+        preventSystemSleep: Bool = true,
         plugins: [String: PluginInstanceConfig] = [:]
     ) {
         self.schemaVersion = schemaVersion
         self.hubName = hubName
         self.mainBridgePort = mainBridgePort
         self.temperatureUnit = temperatureUnit
+        self.preventSystemSleep = preventSystemSleep
         self.plugins = plugins
     }
 
@@ -117,6 +122,7 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
         case hubName
         case mainBridgePort
         case temperatureUnit
+        case preventSystemSleep
         case plugins
     }
 
@@ -126,6 +132,7 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
         self.hubName = try container.decodeIfPresent(String.self, forKey: .hubName) ?? "Atrium Hub"
         self.mainBridgePort = try container.decodeIfPresent(UInt16.self, forKey: .mainBridgePort)
         self.temperatureUnit = try container.decodeIfPresent(TemperatureDisplayUnit.self, forKey: .temperatureUnit) ?? .fahrenheit
+        self.preventSystemSleep = try container.decodeIfPresent(Bool.self, forKey: .preventSystemSleep) ?? true
         self.plugins = try container.decodeIfPresent([String: PluginInstanceConfig].self, forKey: .plugins) ?? [:]
     }
 
