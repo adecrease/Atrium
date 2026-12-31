@@ -52,6 +52,7 @@ final class AtriumAppDelegate: NSObject, NSApplicationDelegate {
     private var isSystemPoweringOff = false
     private var keyMonitor: Any?
     private var powerOffObserver: NSObjectProtocol?
+    private var windowObservers: [NSObjectProtocol] = []
 
     override init() {
         super.init()
@@ -71,6 +72,33 @@ final class AtriumAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        let nc = NotificationCenter.default
+        let showNames: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+        ]
+        for name in showNames {
+            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let win = note.object as? NSWindow
+                MainActor.assumeIsolated {
+                    if let win, self?.isDashboardWindow(win) == true {
+                        self?.showDockIcon()
+                    }
+                }
+            }
+            windowObservers.append(obs)
+        }
+
+        let closeObs = nc.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
+            let closing = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                if let closing, self?.isDashboardWindow(closing) == true {
+                    self?.syncDockVisibility(excluding: closing)
+                }
+            }
+        }
+        windowObservers.append(closeObs)
+
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "q" {
@@ -81,6 +109,15 @@ final class AtriumAppDelegate: NSObject, NSApplicationDelegate {
             }
             return event
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        for window in NSApp.windows where isDashboardWindow(window) {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -97,12 +134,36 @@ final class AtriumAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateCancel
     }
 
+    func showDockIcon() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
     func closeDashboardWindows() {
-        for window in NSApp.windows where window.isVisible && window.level == .normal {
+        for window in NSApp.windows where window.isVisible && isDashboardWindow(window) {
             for sheet in window.sheets {
                 window.endSheet(sheet)
             }
             window.close()
+        }
+        syncDockVisibility(excluding: nil)
+    }
+
+    private func isDashboardWindow(_ window: NSWindow) -> Bool {
+        window.level == .normal
+            && window.sheetParent == nil
+            && window.styleMask.contains(.titled)
+            && !window.isKind(of: NSPanel.self)
+    }
+
+    private func syncDockVisibility(excluding: NSWindow?) {
+        let hasOpenDashboard = NSApp.windows.contains { window in
+            window !== excluding && (window.isVisible || window.isMiniaturized) && isDashboardWindow(window)
+        }
+        let target: NSApplication.ActivationPolicy = hasOpenDashboard ? .regular : .accessory
+        if NSApp.activationPolicy() != target {
+            NSApp.setActivationPolicy(target)
         }
     }
 }

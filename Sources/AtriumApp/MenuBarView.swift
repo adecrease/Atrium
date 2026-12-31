@@ -85,6 +85,7 @@ struct MenuBarView: View {
                     systemImage: "macwindow",
                     shortcutText: nil
                 ) {
+                    AtriumAppDelegate.shared?.showDockIcon()
                     openWindow(id: "dashboard")
                     NSApp.activate(ignoringOtherApps: true)
                 }

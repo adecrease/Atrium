@@ -677,7 +677,12 @@ public actor HAPAccessoryDatabase {
                 guard lc.iid == rc.iid,
                       lc.type == rc.type,
                       lc.perms == rc.perms,
-                      lc.format == rc.format
+                      lc.format == rc.format,
+                      lc.maxLen == rc.maxLen,
+                      lc.minValue == rc.minValue,
+                      lc.maxValue == rc.maxValue,
+                      lc.minStep == rc.minStep,
+                      lc.validValues == rc.validValues
                 else {
                     return false
                 }
