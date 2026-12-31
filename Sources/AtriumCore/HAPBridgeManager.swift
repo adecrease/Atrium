@@ -200,6 +200,9 @@ public actor HAPBridgeManager {
     private var servers: [String: ManagedServer] = [:]
     private var accessories: [String: RegisteredAccessoryRecord] = [:]
     private var matterRVCs: [String: ManagedMatterRVC] = [:]
+    private var deferredBonjourTasks: [String: Task<Void, Never>] = [:]
+    private var pendingConfigBumpTasks: [String: Task<Void, Never>] = [:]
+    private var bridgesNeedingConfigBumpBeforePublish: Set<String> = []
 
     public init(
         paths: AtriumPaths = AtriumPaths(),
@@ -259,6 +262,12 @@ public actor HAPBridgeManager {
 
     /// Stops all HAP bridges, standalone servers, and Matter nodes gracefully.
     public func stopAll() async {
+        for task in deferredBonjourTasks.values { task.cancel() }
+        deferredBonjourTasks.removeAll()
+        for task in pendingConfigBumpTasks.values { task.cancel() }
+        pendingConfigBumpTasks.removeAll()
+        bridgesNeedingConfigBumpBeforePublish.removeAll()
+
         for managed in servers.values {
             await managed.hksvController?.stop()
             await managed.liveStreamManager?.stopAllStreams()
@@ -426,6 +435,7 @@ public actor HAPBridgeManager {
                         perms: SDKToHAPMapper.permissions(chDesc.permissions),
                         format: SDKToHAPMapper.format(chDesc.format),
                         value: initialHAPValue,
+                        unit: SDKToHAPMapper.unit(chDesc.kind),
                         maxLen: chDesc.maxLen,
                         minValue: chDesc.minValue,
                         maxValue: chDesc.maxValue,
@@ -460,6 +470,8 @@ public actor HAPBridgeManager {
 
         if let onWrite {
             let accID = descriptor.id
+            let accName = descriptor.name
+            let hubLog = logHub
             for (cid, svcID, kind) in writeBindings {
                 await managed.server.database.setWriteHandler(for: cid) { _, newVal in
                     let sdkVal = SDKToHAPMapper.sdkValue(newVal)
@@ -468,7 +480,11 @@ public actor HAPBridgeManager {
                             return SDKToHAPMapper.hapValue(reply)
                         }
                     } catch {
-                        // Keep written value cached; plugin logs the error.
+                        await hubLog.log(
+                            source: "hap",
+                            level: .warning,
+                            message: "Write handler error for '\(accName)' (\(svcID).\(kind.canonicalName)): \(error.localizedDescription)"
+                        )
                     }
                     return nil
                 }
@@ -486,9 +502,25 @@ public actor HAPBridgeManager {
         }
 
         if isStandalone {
-            _ = try await managed.server.start()
-        } else if structureChanged {
-            _ = try? await managed.server.bumpConfigurationNumberAndRefreshBonjour()
+            let bound = try await managed.server.start()
+            await idRegistry.recordPort(bound, forBridgeID: bridgeID)
+        } else {
+            let signature = Self.accessoryStructureSignature(hapAccessory)
+            let persistedChanged = await idRegistry.updateAccessorySignature(
+                bridgeID: bridgeID,
+                accessoryKey: compositeKey,
+                signature: signature
+            )
+            let shouldBump = persistedChanged && structureChanged
+
+            if !managed.server.isBonjourAdvertising && advertiseBonjour {
+                if shouldBump {
+                    bridgesNeedingConfigBumpBeforePublish.insert(bridgeID)
+                }
+                scheduleDeferredBonjourPublish(bridgeID: bridgeID, delayMilliseconds: 600)
+            } else if shouldBump {
+                scheduleDebouncedConfigBump(bridgeID: bridgeID)
+            }
         }
 
         accessories[compositeKey] = RegisteredAccessoryRecord(
@@ -563,14 +595,16 @@ public actor HAPBridgeManager {
 
         let store = makePairingStore(key: bridgeID)
         let category: HAPAccessoryCategory = descriptor.isDoorbell ? .videoDoorbell : .ipCamera
-        let server = HAPServer(
-            configuration: HAPServerConfiguration(
-                displayName: descriptor.name,
-                model: descriptor.model,
-                category: category,
-                port: descriptor.standalonePort,
-                advertiseBonjour: advertiseBonjour
-            ),
+        let persistedPort = await idRegistry.preferredPort(forBridgeID: bridgeID)
+        let preferredPort = descriptor.standalonePort ?? persistedPort
+        let server = try await startHAPServerWithStablePort(
+            bridgeID: bridgeID,
+            displayName: descriptor.name,
+            model: descriptor.model,
+            category: category,
+            explicitPort: descriptor.standalonePort,
+            preferredPort: preferredPort,
+            deferBonjour: false,
             database: built.database,
             pairingStore: store,
             resourceHandler: { body, _ in
@@ -617,7 +651,6 @@ public actor HAPBridgeManager {
             }
         }
 
-        _ = try await server.start()
         let camSig = "hksv=\(descriptor.enableHKSV);spk=\(descriptor.hasSpeaker);db=\(descriptor.isDoorbell);led=\(includeStatusLight);smart=\(descriptor.smartDetectSensorTypes.joined(separator: ","))"
         let structureChanged = await idRegistry.updateCameraSignature(bridgeID: bridgeID, signature: camSig)
         let pairingState = try? await store.loadState()
@@ -1218,18 +1251,25 @@ public actor HAPBridgeManager {
             model: model,
             serialNumber: state.deviceID
         )
-        let server = HAPServer(
-            configuration: HAPServerConfiguration(
-                displayName: displayName,
-                model: model,
-                category: .bridge,
-                port: port,
-                advertiseBonjour: advertiseBonjour
-            ),
+        // For paired bridges that already have persisted accessories, defer Bonjour advertisement
+        // briefly so plugins finish populating `aid >= 2` before Apple Home fetches `/accessories`.
+        let hasPriorAccessories = await idRegistry.hasPersistedAccessories(forBridgeID: bridgeID)
+        let deferBonjour = advertiseBonjour && state.isPaired && hasPriorAccessories
+        let persistedPort = await idRegistry.preferredPort(forBridgeID: bridgeID)
+        let preferredPort = port ?? persistedPort
+
+        let server = try await startHAPServerWithStablePort(
+            bridgeID: bridgeID,
+            displayName: displayName,
+            model: model,
+            category: .bridge,
+            explicitPort: port,
+            preferredPort: preferredPort,
+            deferBonjour: deferBonjour,
             database: db,
-            pairingStore: store
+            pairingStore: store,
+            resourceHandler: nil
         )
-        _ = try await server.start()
 
         let managed = ManagedServer(
             id: bridgeID,
@@ -1239,12 +1279,138 @@ public actor HAPBridgeManager {
             pairingStore: store
         )
         servers[bridgeID] = managed
+        if deferBonjour {
+            // Safety fallback: publish Bonjour after 4s even if a plugin fails to connect at boot.
+            scheduleDeferredBonjourPublish(bridgeID: bridgeID, delayMilliseconds: 4000)
+        }
         await logHub.log(
             source: "hap",
             level: .info,
-            message: "Started HAP Bridge '\(displayName)' (id=\(bridgeID), port=\(server.listeningPort ?? 0))"
+            message: "Started HAP Bridge '\(displayName)' (id=\(bridgeID), port=\(server.listeningPort ?? 0)\(deferBonjour ? ", bonjour=deferred" : ""))"
         )
         return managed
+    }
+
+    private func startHAPServerWithStablePort(
+        bridgeID: String,
+        displayName: String,
+        model: String,
+        category: HAPAccessoryCategory,
+        explicitPort: UInt16?,
+        preferredPort: UInt16?,
+        deferBonjour: Bool,
+        database: HAPAccessoryDatabase,
+        pairingStore: any HAPPairingStore,
+        resourceHandler: HAPServer.ResourceHandler?
+    ) async throws -> HAPServer {
+        let hubLog = logHub
+        let onPutError: @Sendable (String) -> Void = { detail in
+            Task {
+                await hubLog.log(
+                    source: "hap",
+                    level: .warning,
+                    message: "HAP PUT error on '\(displayName)': \(detail)"
+                )
+            }
+        }
+        let onRequestTrace: (@Sendable (String) -> Void)? = nil
+        if let candidate = explicitPort ?? preferredPort {
+            let server = HAPServer(
+                configuration: HAPServerConfiguration(
+                    displayName: displayName,
+                    model: model,
+                    category: category,
+                    port: candidate,
+                    advertiseBonjour: advertiseBonjour,
+                    deferBonjourAdvertisement: deferBonjour
+                ),
+                database: database,
+                pairingStore: pairingStore,
+                resourceHandler: resourceHandler,
+                onPutError: onPutError,
+                onRequestTrace: onRequestTrace
+            )
+            do {
+                let bound = try await server.start()
+                await idRegistry.recordPort(bound, forBridgeID: bridgeID)
+                return server
+            } catch {
+                // If user explicitly configured a fixed port, surface the bind error;
+                // if this was just a previously cached auto-port, fall back cleanly to ephemeral.
+                if explicitPort != nil {
+                    throw error
+                }
+                server.stop()
+            }
+        }
+
+        let fallbackServer = HAPServer(
+            configuration: HAPServerConfiguration(
+                displayName: displayName,
+                model: model,
+                category: category,
+                port: nil,
+                advertiseBonjour: advertiseBonjour,
+                deferBonjourAdvertisement: deferBonjour
+            ),
+            database: database,
+            pairingStore: pairingStore,
+            resourceHandler: resourceHandler,
+            onPutError: onPutError,
+            onRequestTrace: onRequestTrace
+        )
+        let bound = try await fallbackServer.start()
+        await idRegistry.recordPort(bound, forBridgeID: bridgeID)
+        return fallbackServer
+    }
+
+    private func scheduleDeferredBonjourPublish(bridgeID: String, delayMilliseconds: Int) {
+        deferredBonjourTasks[bridgeID]?.cancel()
+        deferredBonjourTasks[bridgeID] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            guard !Task.isCancelled, let self else { return }
+            await self.publishDeferredBonjour(bridgeID: bridgeID)
+        }
+    }
+
+    private func publishDeferredBonjour(bridgeID: String) async {
+        deferredBonjourTasks.removeValue(forKey: bridgeID)
+        guard let managed = servers[bridgeID] else { return }
+        if bridgesNeedingConfigBumpBeforePublish.remove(bridgeID) != nil {
+            _ = try? await managed.server.bumpConfigurationNumberAndRefreshBonjour()
+        }
+        await managed.server.startBonjourAdvertisement()
+    }
+
+    private func scheduleDebouncedConfigBump(bridgeID: String) {
+        pendingConfigBumpTasks[bridgeID]?.cancel()
+        pendingConfigBumpTasks[bridgeID] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            await self.flushDebouncedConfigBump(bridgeID: bridgeID)
+        }
+    }
+
+    private func flushDebouncedConfigBump(bridgeID: String) async {
+        pendingConfigBumpTasks.removeValue(forKey: bridgeID)
+        guard let managed = servers[bridgeID] else { return }
+        _ = try? await managed.server.bumpConfigurationNumberAndRefreshBonjour()
+    }
+
+    private static func accessoryStructureSignature(_ accessory: HAPAccessory) -> String {
+        var parts: [String] = ["aid=\(accessory.aid)"]
+        for svc in accessory.services {
+            let linked = svc.linkedServiceIIDs.map(String.init).joined(separator: ",")
+            parts.append("S:\(svc.iid):\(svc.type):p=\(svc.isPrimary ? 1 : 0):h=\(svc.isHidden ? 1 : 0):l=\(linked)")
+            for ch in svc.characteristics {
+                let perms = ch.perms.map(\.rawValue).joined(separator: ",")
+                let vals = ch.validValues?.map(String.init).joined(separator: ",") ?? ""
+                parts.append(
+                    "C:\(ch.iid):\(ch.type):\(ch.format.rawValue):\(perms):u=\(ch.unit?.rawValue ?? ""):ml=\(ch.maxLen.map(String.init) ?? ""):min=\(ch.minValue.map { String($0) } ?? ""):max=\(ch.maxValue.map { String($0) } ?? ""):st=\(ch.minStep.map { String($0) } ?? ""):vv=\(vals)"
+                )
+            }
+        }
+        return parts.joined(separator: "|")
     }
 
     private func makePairingStore(key: String) -> any HAPPairingStore {

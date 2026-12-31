@@ -19,6 +19,8 @@ public actor AccessoryIDRegistry {
     private struct RegistryFile: Codable {
         var bridges: [String: BridgeAllocation] = [:]
         var cameraSignatures: [String: String]? = nil
+        var bridgePorts: [String: UInt16]? = nil
+        var accessorySignatures: [String: [String: String]]? = nil
     }
 
     public nonisolated let fileURL: URL?
@@ -119,5 +121,62 @@ public actor AccessoryIDRegistry {
         state.cameraSignatures = sigs
         persist()
         return previous != nil
+    }
+
+    /// Returns the previously bound TCP port for a bridge or standalone camera, if any,
+    /// so restarts re-bind the same port instead of churning ephemeral ports in Apple Home.
+    public func preferredPort(forBridgeID bridgeID: String) -> UInt16? {
+        loadIfNeeded()
+        return state.bridgePorts?[bridgeID]
+    }
+
+    /// Persists the actual bound TCP port for a bridge or standalone camera.
+    public func recordPort(_ port: UInt16, forBridgeID bridgeID: String) {
+        guard port > 0 else { return }
+        loadIfNeeded()
+        var ports = state.bridgePorts ?? [:]
+        guard ports[bridgeID] != port else { return }
+        ports[bridgeID] = port
+        state.bridgePorts = ports
+        persist()
+    }
+
+    /// True if this bridge already has persisted bridged accessories from a prior run.
+    public func hasPersistedAccessories(forBridgeID bridgeID: String) -> Bool {
+        loadIfNeeded()
+        return !(state.bridges[bridgeID]?.accessories.isEmpty ?? true)
+    }
+
+    /// Records the structural signature of a bridged accessory and returns `true` only if the
+    /// accessory is genuinely new or changed compared to the last persisted run (preventing
+    /// spurious `c#` increments on every restart).
+    public func updateAccessorySignature(
+        bridgeID: String,
+        accessoryKey: String,
+        signature: String
+    ) -> Bool {
+        loadIfNeeded()
+        var byBridge = state.accessorySignatures ?? [:]
+        var map = byBridge[bridgeID] ?? [:]
+        if map[accessoryKey] == signature {
+            return false
+        }
+        let hadPriorRecord = map[accessoryKey] != nil
+        let hadAnyPriorRecords = !map.isEmpty
+        map[accessoryKey] = signature
+        byBridge[bridgeID] = map
+        state.accessorySignatures = byBridge
+        persist()
+        // First time ever migrating existing accessories into `accessorySignatures` (map was empty
+        // while `bridges[bridgeID]` already existed) shouldn't bump unnecessarily; genuine additions
+        // or modifications return `true`.
+        if hadPriorRecord {
+            return true
+        }
+        if hadAnyPriorRecords {
+            return true
+        }
+        let existedBeforeMigration = (state.bridges[bridgeID]?.accessories[accessoryKey] != nil)
+        return !existedBeforeMigration
     }
 }

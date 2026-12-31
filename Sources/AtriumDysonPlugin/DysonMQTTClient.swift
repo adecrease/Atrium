@@ -462,9 +462,17 @@ public actor DysonFanMQTTClient {
 
     public func setPower(_ on: Bool) async throws {
         if device.family.isLinkProtocol {
-            try await sendStateSet(["fmod": .string(on ? (state.isAutoMode ? "AUTO" : "FAN") : "OFF")])
+            var fields: [String: JSONValue] = ["fmod": .string(on ? (state.isAutoMode ? "AUTO" : "FAN") : "OFF")]
+            if device.family.supportsHeating && (!on || !state.isOn) {
+                fields["hmod"] = .string("OFF")
+            }
+            try await sendStateSet(fields)
         } else {
-            try await sendStateSet(["fpwr": .string(on ? "ON" : "OFF")])
+            var fields: [String: JSONValue] = ["fpwr": .string(on ? "ON" : "OFF")]
+            if device.family.supportsHeating && (!on || !state.isOn) {
+                fields["hmod"] = .string("OFF")
+            }
+            try await sendStateSet(fields)
         }
     }
 
@@ -484,9 +492,17 @@ public actor DysonFanMQTTClient {
         let clamped = min(max(speed, 1), 10)
         let formatted = String(format: "%04d", clamped)
         if device.family.isLinkProtocol {
-            try await sendStateSet(["fmod": .string("FAN"), "fnsp": .string(formatted)])
+            var fields: [String: JSONValue] = ["fmod": .string("FAN"), "fnsp": .string(formatted)]
+            if device.family.supportsHeating && !state.isOn {
+                fields["hmod"] = .string("OFF")
+            }
+            try await sendStateSet(fields)
         } else {
-            try await sendStateSet(["fpwr": .string("ON"), "auto": .string("OFF"), "fnsp": .string(formatted)])
+            var fields: [String: JSONValue] = ["fpwr": .string("ON"), "auto": .string("OFF"), "fnsp": .string(formatted)]
+            if device.family.supportsHeating && !state.isOn {
+                fields["hmod"] = .string("OFF")
+            }
+            try await sendStateSet(fields)
         }
     }
 
@@ -547,10 +563,57 @@ public actor DysonFanMQTTClient {
         let clampedC = min(max(celsius, 1.0), 37.0)
         let deciKelvin = Int(((clampedC + 273.15) * 10.0).rounded())
         let clampedDK = min(max(deciKelvin, 2740), 3100)
-        try await sendStateSet([
+        var fields: [String: JSONValue] = [
             "hmod": .string("HEAT"),
             "hmax": .string(String(format: "%04d", clampedDK)),
-        ])
+        ]
+        if !state.isOn {
+            if device.family.isLinkProtocol {
+                fields["fmod"] = .string("FAN")
+            } else {
+                fields["fpwr"] = .string("ON")
+            }
+        }
+        try await sendStateSet(fields)
+    }
+
+    /// Atomic HAP `Thermostat` mode transition: `0`=Off, `1`=Heat, `2`=Cool (Fan), `3`=Auto.
+    public func setThermostatMode(_ hapMode: Int) async throws {
+        switch hapMode {
+        case 0: // Off
+            try await setPower(false)
+        case 1: // Heat
+            if device.family.isLinkProtocol {
+                try await sendStateSet(["fmod": .string("FAN"), "hmod": .string("HEAT")])
+            } else {
+                try await sendStateSet([
+                    "fpwr": .string("ON"),
+                    "auto": .string("OFF"),
+                    "hmod": .string("HEAT"),
+                ])
+            }
+        case 2: // Cool (Fan)
+            if device.family.isLinkProtocol {
+                try await sendStateSet(["fmod": .string("FAN"), "hmod": .string("OFF")])
+            } else {
+                try await sendStateSet([
+                    "fpwr": .string("ON"),
+                    "auto": .string("OFF"),
+                    "hmod": .string("OFF"),
+                ])
+            }
+        case 3: // Auto
+            if device.family.isLinkProtocol {
+                try await sendStateSet(["fmod": .string("AUTO")])
+            } else {
+                try await sendStateSet([
+                    "fpwr": .string("ON"),
+                    "auto": .string("ON"),
+                ])
+            }
+        default:
+            break
+        }
     }
 
     public func requestRefresh() async throws {

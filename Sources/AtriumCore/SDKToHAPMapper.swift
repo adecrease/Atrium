@@ -146,6 +146,23 @@ public enum SDKToHAPMapper {
         }
     }
 
+    /// Standard HAP Spec R2 unit for characteristics that define one.
+    public static func unit(_ kind: CharacteristicKind) -> HAPUnit? {
+        switch kind {
+        case .currentTemperature, .targetTemperature, .coolingThresholdTemperature, .heatingThresholdTemperature:
+            return .celsius
+        case .currentRelativeHumidity, .rotationSpeed, .brightness, .saturation,
+             .currentPosition, .targetPosition, .batteryLevel, .filterLifeLevel:
+            return .percentage
+        case .hue:
+            return .arcdegrees
+        case .currentAmbientLightLevel:
+            return .lux
+        default:
+            return nil
+        }
+    }
+
     public static func permissions(_ perms: [CharacteristicPermission]) -> [HAPPermission] {
         perms.map {
             switch $0 {

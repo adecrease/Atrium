@@ -12,19 +12,25 @@ public struct HAPServerConfiguration: Sendable, Equatable {
     public let port: UInt16?
     /// Enable Bonjour `_hap._tcp.` mDNS advertisement (disable in loopback unit tests).
     public let advertiseBonjour: Bool
+    /// When true (and `advertiseBonjour` is true), binds the TCP listener immediately but waits
+    /// until `startBonjourAdvertisement()` is called before advertising `_hap._tcp.` on mDNS.
+    /// Prevents HomeKit controllers from fetching an empty bridge during plugin startup.
+    public let deferBonjourAdvertisement: Bool
 
     public init(
         displayName: String,
         model: String,
         category: HAPAccessoryCategory,
         port: UInt16? = nil,
-        advertiseBonjour: Bool = true
+        advertiseBonjour: Bool = true,
+        deferBonjourAdvertisement: Bool = false
     ) {
         self.displayName = displayName
         self.model = model
         self.category = category
         self.port = port
         self.advertiseBonjour = advertiseBonjour
+        self.deferBonjourAdvertisement = deferBonjourAdvertisement
     }
 }
 
@@ -44,6 +50,8 @@ public final class HAPServer: @unchecked Sendable {
     public let pairingStore: any HAPPairingStore
 
     private let resourceHandler: ResourceHandler?
+    private let onPutError: (@Sendable (String) -> Void)?
+    private let onRequestTrace: (@Sendable (String) -> Void)?
     private let queue: DispatchQueue
     private let lock = OSAllocatedUnfairLock(initialState: ServerState())
 
@@ -52,18 +60,23 @@ public final class HAPServer: @unchecked Sendable {
         var boundPort: UInt16?
         var connections: [UUID: HAPClientConnection] = [:]
         var isStopped = false
+        var isBonjourPublished = false
     }
 
     public init(
         configuration: HAPServerConfiguration,
         database: HAPAccessoryDatabase,
         pairingStore: any HAPPairingStore,
-        resourceHandler: ResourceHandler? = nil
+        resourceHandler: ResourceHandler? = nil,
+        onPutError: (@Sendable (String) -> Void)? = nil,
+        onRequestTrace: (@Sendable (String) -> Void)? = nil
     ) {
         self.configuration = configuration
         self.database = database
         self.pairingStore = pairingStore
         self.resourceHandler = resourceHandler
+        self.onPutError = onPutError
+        self.onRequestTrace = onRequestTrace
         self.queue = DispatchQueue(label: "dev.atrium.hap.\(UUID().uuidString.prefix(8))")
     }
 
@@ -93,7 +106,8 @@ public final class HAPServer: @unchecked Sendable {
             listener = try NWListener(using: params)
         }
 
-        if configuration.advertiseBonjour {
+        let shouldPublishImmediately = configuration.advertiseBonjour && !configuration.deferBonjourAdvertisement
+        if shouldPublishImmediately {
             listener.service = makeBonjourService(state: initialState)
         }
 
@@ -138,6 +152,7 @@ public final class HAPServer: @unchecked Sendable {
             lock.withLock {
                 $0.listener = listener
                 $0.isStopped = false
+                $0.isBonjourPublished = shouldPublishImmediately
             }
 
             listener.start(queue: queue)
@@ -150,6 +165,7 @@ public final class HAPServer: @unchecked Sendable {
     public func stop() {
         let (listener, conns) = lock.withLock { state -> (NWListener?, [HAPClientConnection]) in
             state.isStopped = true
+            state.isBonjourPublished = false
             let l = state.listener
             state.listener = nil
             state.boundPort = nil
@@ -167,9 +183,29 @@ public final class HAPServer: @unchecked Sendable {
         }
     }
 
+    /// Publishes `_hap._tcp.` on Bonjour if `deferBonjourAdvertisement` was enabled on startup.
+    public func startBonjourAdvertisement() async {
+        guard configuration.advertiseBonjour,
+              let state = try? await pairingStore.loadState()
+        else { return }
+
+        let service = makeBonjourService(state: state)
+        lock.withLock { st in
+            guard !st.isStopped, let listener = st.listener else { return }
+            st.isBonjourPublished = true
+            listener.service = service
+        }
+    }
+
+    /// True if `_hap._tcp.` is currently published on Bonjour.
+    public var isBonjourAdvertising: Bool {
+        lock.withLock { $0.isBonjourPublished }
+    }
+
     /// Refreshes the Bonjour TXT record (e.g. after pairing/unpairing or config number bump).
     public func refreshBonjourAdvertisement() async {
         guard configuration.advertiseBonjour,
+              lock.withLock({ $0.isBonjourPublished }),
               let state = try? await pairingStore.loadState()
         else { return }
 
@@ -182,7 +218,7 @@ public final class HAPServer: @unchecked Sendable {
     @discardableResult
     public func bumpConfigurationNumberAndRefreshBonjour() async throws -> Int {
         let updated = try await pairingStore.incrementConfigurationNumber()
-        if configuration.advertiseBonjour {
+        if configuration.advertiseBonjour && lock.withLock({ $0.isBonjourPublished }) {
             let service = makeBonjourService(state: updated)
             lock.withLock { $0.listener?.service = service }
         }
@@ -258,6 +294,27 @@ public final class HAPServer: @unchecked Sendable {
             onControllerRemoved: { [weak self] removedID in
                 self?.disconnectController(identifier: removedID)
             },
+            onPutCharacteristicsChanged: { [weak self] senderID, events in
+                guard let self else { return }
+                let others = self.lock.withLock { state in
+                    state.connections.values.filter { $0.id != senderID }
+                }
+                guard !others.isEmpty else { return }
+                Task {
+                    for (cid, payload) in events {
+                        let eventBytes = HAPHTTPResponse.eventJSON(payload).serialize()
+                        for conn in others {
+                            await conn.sendEventIfSubscribed(characteristicID: cid, serializedEvent: eventBytes)
+                        }
+                    }
+                }
+            },
+            onPutError: { [weak self] detail in
+                guard let self else { return }
+                Self.logger.warning("HAP PUT error on '\(self.configuration.displayName, privacy: .public)': \(detail, privacy: .public)")
+                self.onPutError?(detail)
+            },
+            onRequestTrace: onRequestTrace,
             onClosed: { [weak self] closedID in
                 _ = self?.lock.withLock { $0.connections.removeValue(forKey: closedID) }
             }
@@ -291,6 +348,9 @@ private final class HAPClientConnection: @unchecked Sendable {
     private let pairing: HAPPairingProtocol
     private let resourceHandler: HAPServer.ResourceHandler?
     private let onControllerRemoved: @Sendable (String) -> Void
+    private let onPutCharacteristicsChanged: @Sendable (UUID, [(id: HAPCharacteristicID, payload: Data)]) -> Void
+    private let onPutError: @Sendable (String) -> Void
+    private let onRequestTrace: (@Sendable (String) -> Void)?
     private let onClosed: @Sendable (UUID) -> Void
 
     private let stateActor = ConnectionStateActor()
@@ -300,6 +360,7 @@ private final class HAPClientConnection: @unchecked Sendable {
         var session: HAPVerifiedSession?
         var cipher: HAPSessionCipher?
         var subscriptions: Set<HAPCharacteristicID> = []
+        var preparedWrite: (pid: UInt64, expiresAt: ContinuousClock.Instant)?
         var isClosed = false
 
         func decryptAndParse(_ raw: Data) throws -> [HAPHTTPRequest] {
@@ -336,9 +397,25 @@ private final class HAPClientConnection: @unchecked Sendable {
             !isClosed && session != nil && subscriptions.contains(id)
         }
 
+        func storePreparedWrite(pid: UInt64, ttlMilliseconds: UInt64) {
+            let clampedTTL = min(ttlMilliseconds, 600_000)
+            preparedWrite = (pid: pid, expiresAt: ContinuousClock.now + .milliseconds(Int64(clampedTTL)))
+        }
+
+        /// Validates and consumes a prepared timed write matching `pid` (HAP Spec R2 §6.7.2.4).
+        /// Returns `0` on success, `-70408` if the TTL expired, or `-70410` if no matching PID exists.
+        func consumePreparedWrite(pid: UInt64) -> Int {
+            guard let pending = preparedWrite else { return -70410 }
+            preparedWrite = nil
+            guard pending.pid == pid else { return -70410 }
+            guard ContinuousClock.now <= pending.expiresAt else { return -70408 }
+            return 0
+        }
+
         func markClosed() -> Bool {
             if isClosed { return false }
             isClosed = true
+            preparedWrite = nil
             subscriptions.removeAll()
             return true
         }
@@ -353,6 +430,9 @@ private final class HAPClientConnection: @unchecked Sendable {
         resourceHandler: HAPServer.ResourceHandler?,
         onPairingStateChanged: @escaping @Sendable (Bool) -> Void,
         onControllerRemoved: @escaping @Sendable (String) -> Void,
+        onPutCharacteristicsChanged: @escaping @Sendable (UUID, [(id: HAPCharacteristicID, payload: Data)]) -> Void,
+        onPutError: @escaping @Sendable (String) -> Void,
+        onRequestTrace: (@Sendable (String) -> Void)?,
         onClosed: @escaping @Sendable (UUID) -> Void
     ) {
         self.id = id
@@ -362,6 +442,9 @@ private final class HAPClientConnection: @unchecked Sendable {
         self.pairing = HAPPairingProtocol(store: pairingStore, onPairingStateChanged: onPairingStateChanged)
         self.resourceHandler = resourceHandler
         self.onControllerRemoved = onControllerRemoved
+        self.onPutCharacteristicsChanged = onPutCharacteristicsChanged
+        self.onPutError = onPutError
+        self.onRequestTrace = onRequestTrace
         self.onClosed = onClosed
     }
 
@@ -476,42 +559,83 @@ private final class HAPClientConnection: @unchecked Sendable {
                 return (.hapJSON(Data(#"{"status":-70401}"#.utf8), statusCode: 470, reason: "Connection Authorization Required"), nil, nil)
             }
 
+            let result: (HAPHTTPResponse, HAPVerifiedSession?, String?)
             switch (request.method, request.path) {
             case ("POST", "/pairings"):
                 let outcome = await pairing.handlePairings(request.body, session: session)
-                return (.tlv(outcome.responseTLV), nil, outcome.removedControllerID)
+                result = (.tlv(outcome.responseTLV), nil, outcome.removedControllerID)
 
             case ("GET", "/accessories"):
                 do {
                     let json = try await database.serializeAccessoriesJSON()
-                    return (.hapJSON(json), nil, nil)
+                    result = (.hapJSON(json), nil, nil)
                 } catch {
-                    return (.internalError, nil, nil)
+                    result = (.internalError, nil, nil)
                 }
 
             case ("GET", "/characteristics"):
                 let subs = await stateActor.subscriptions
                 let resp = await database.handleGetCharacteristics(queryItems: request.queryItems, subscribedIDs: subs)
-                return (resp, nil, nil)
+                result = (resp, nil, nil)
+
+            case ("PUT", "/prepare"):
+                struct PrepareBody: Decodable {
+                    let ttl: UInt64
+                    let pid: UInt64
+                }
+                if let body = try? JSONDecoder().decode(PrepareBody.self, from: request.body) {
+                    await stateActor.storePreparedWrite(pid: body.pid, ttlMilliseconds: body.ttl)
+                    result = (.hapJSON(Data(#"{"status":0}"#.utf8)), nil, nil)
+                } else {
+                    onPutError("malformed PUT /prepare body")
+                    result = (.hapJSON(Data(#"{"status":-70410}"#.utf8)), nil, nil)
+                }
 
             case ("PUT", "/characteristics"):
+                struct PIDEnvelope: Decodable {
+                    let pid: UInt64?
+                }
+                if let env = try? JSONDecoder().decode(PIDEnvelope.self, from: request.body),
+                   let pid = env.pid
+                {
+                    let status = await stateActor.consumePreparedWrite(pid: pid)
+                    if status != 0 {
+                        onPutError("timed write rejected (pid=\(pid), status=\(status))")
+                        result = (.hapJSON(Data(#"{"status":\#(status)}"#.utf8)), nil, nil)
+                        break
+                    }
+                }
                 let outcome = await database.handlePutCharacteristics(body: request.body, session: session)
                 await stateActor.updateSubscriptions(
                     add: outcome.eventSubscriptionsToAdd,
                     remove: outcome.eventSubscriptionsToRemove
                 )
-                return (outcome.response, nil, nil)
+                if !outcome.errorDescriptions.isEmpty {
+                    onPutError(outcome.errorDescriptions.joined(separator: "; "))
+                }
+                if !outcome.changedEvents.isEmpty {
+                    onPutCharacteristicsChanged(id, outcome.changedEvents)
+                }
+                result = (outcome.response, nil, nil)
 
             case ("POST", "/resource"):
                 if let resourceHandler {
                     let resp = await resourceHandler(request.body, session)
-                    return (resp, nil, nil)
+                    result = (resp, nil, nil)
+                } else {
+                    result = (.notFound, nil, nil)
                 }
-                return (.notFound, nil, nil)
 
             default:
-                return (.notFound, nil, nil)
+                result = (.notFound, nil, nil)
             }
+            if let onRequestTrace {
+                let bodyPreview = (request.method == "PUT" && request.body.count <= 512)
+                    ? " body=\(String(data: request.body, encoding: .utf8) ?? "<bin>")"
+                    : ""
+                onRequestTrace("\(request.method) \(request.rawTarget)\(bodyPreview) -> \(result.0.statusCode)")
+            }
+            return result
         }
     }
 

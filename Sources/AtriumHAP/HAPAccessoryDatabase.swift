@@ -61,6 +61,15 @@ public enum HAPFormat: String, Sendable, Codable, Equatable {
     case data
 }
 
+/// HAP characteristic units (HAP Spec R2 Table 6-6).
+public enum HAPUnit: String, Sendable, Codable, Equatable {
+    case celsius
+    case percentage
+    case arcdegrees
+    case lux
+    case seconds
+}
+
 /// HAP characteristic permissions (HAP Spec R2 Table 6-4).
 public enum HAPPermission: String, Sendable, Codable, Equatable {
     case pairedRead = "pr"
@@ -132,6 +141,7 @@ public struct HAPCharacteristic: Sendable {
     public let perms: [HAPPermission]
     public let format: HAPFormat
     public var value: HAPValue?
+    public let unit: HAPUnit?
     public let maxLen: Int?
     public let minValue: Double?
     public let maxValue: Double?
@@ -144,6 +154,7 @@ public struct HAPCharacteristic: Sendable {
         perms: [HAPPermission],
         format: HAPFormat,
         value: HAPValue? = nil,
+        unit: HAPUnit? = nil,
         maxLen: Int? = nil,
         minValue: Double? = nil,
         maxValue: Double? = nil,
@@ -155,6 +166,7 @@ public struct HAPCharacteristic: Sendable {
         self.perms = perms
         self.format = format
         self.value = value
+        self.unit = unit
         self.maxLen = maxLen
         self.minValue = minValue
         self.maxValue = maxValue
@@ -176,6 +188,7 @@ public struct HAPCharacteristic: Sendable {
         if isReadable {
             obj["value"] = (value ?? .null).toJSONObject()
         }
+        if let unit { obj["unit"] = unit.rawValue }
         if let maxLen { obj["maxLen"] = maxLen }
         if let minValue { obj["minValue"] = minValue }
         if let maxValue { obj["maxValue"] = maxValue }
@@ -417,6 +430,7 @@ public actor HAPAccessoryDatabase {
             if includeEV { entry["ev"] = subscribedIDs.contains(cid) }
             if includeMeta {
                 entry["format"] = ch.format.rawValue
+                if let unit = ch.unit { entry["unit"] = unit.rawValue }
                 if let maxLen = ch.maxLen { entry["maxLen"] = maxLen }
                 if let minValue = ch.minValue { entry["minValue"] = minValue }
                 if let maxValue = ch.maxValue { entry["maxValue"] = maxValue }
@@ -452,6 +466,11 @@ public actor HAPAccessoryDatabase {
         public let response: HAPHTTPResponse
         public let eventSubscriptionsToAdd: [HAPCharacteristicID]
         public let eventSubscriptionsToRemove: [HAPCharacteristicID]
+        /// Value changes produced by `PUT /characteristics` writes, ready to broadcast as `EVENT/1.0`
+        /// to all *other* subscribed controllers per HAP Spec R2 §6.8.1.
+        public let changedEvents: [(id: HAPCharacteristicID, payload: Data)]
+        /// Non-zero HAP status diagnostics from failed writes or subscriptions.
+        public let errorDescriptions: [String]
     }
 
     /// Handles `PUT /characteristics` (value writes and `ev` event subscriptions).
@@ -462,11 +481,19 @@ public actor HAPAccessoryDatabase {
         guard let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let list = root["characteristics"] as? [[String: Any]]
         else {
-            return PutCharacteristicsOutcome(response: .badRequest, eventSubscriptionsToAdd: [], eventSubscriptionsToRemove: [])
+            return PutCharacteristicsOutcome(
+                response: .badRequest,
+                eventSubscriptionsToAdd: [],
+                eventSubscriptionsToRemove: [],
+                changedEvents: [],
+                errorDescriptions: ["malformed PUT /characteristics JSON"]
+            )
         }
 
         var addEV: [HAPCharacteristicID] = []
         var removeEV: [HAPCharacteristicID] = []
+        var changedEvents: [(id: HAPCharacteristicID, payload: Data)] = []
+        var errorDescriptions: [String] = []
         var statusEntries: [[String: Any]] = []
         var hasError = false
         var hasWriteResponse = false
@@ -475,12 +502,19 @@ public actor HAPAccessoryDatabase {
             guard let aid = item["aid"] as? Int,
                   let iid = item["iid"] as? Int
             else {
-                return PutCharacteristicsOutcome(response: .badRequest, eventSubscriptionsToAdd: [], eventSubscriptionsToRemove: [])
+                return PutCharacteristicsOutcome(
+                    response: .badRequest,
+                    eventSubscriptionsToAdd: [],
+                    eventSubscriptionsToRemove: [],
+                    changedEvents: [],
+                    errorDescriptions: ["missing aid/iid in PUT /characteristics"]
+                )
             }
 
             let cid = HAPCharacteristicID(aid: aid, iid: iid)
             guard let ch = findCharacteristic(cid) else {
                 hasError = true
+                errorDescriptions.append("aid=\(aid) iid=\(iid) status=-70409 (not found)")
                 statusEntries.append(["aid": aid, "iid": iid, "status": -70409])
                 continue
             }
@@ -490,6 +524,7 @@ public actor HAPAccessoryDatabase {
                     if evBool { addEV.append(cid) } else { removeEV.append(cid) }
                 } else {
                     hasError = true
+                    errorDescriptions.append("aid=\(aid) iid=\(iid) type=\(ch.type) status=-70406 (events unsupported)")
                     statusEntries.append(["aid": aid, "iid": iid, "status": -70406]) // Notification not supported
                     continue
                 }
@@ -499,23 +534,46 @@ public actor HAPAccessoryDatabase {
             if let rawVal = item["value"] {
                 guard ch.isWritable else {
                     hasError = true
+                    errorDescriptions.append("aid=\(aid) iid=\(iid) type=\(ch.type) status=-70404 (read-only)")
                     statusEntries.append(["aid": aid, "iid": iid, "status": -70404]) // Read-only
                     continue
                 }
                 guard let typed = HAPValue.fromJSONObject(rawVal, format: ch.format) else {
                     hasError = true
+                    errorDescriptions.append("aid=\(aid) iid=\(iid) type=\(ch.type) format=\(ch.format.rawValue) status=-70410 (invalid value '\(rawVal)')")
                     statusEntries.append(["aid": aid, "iid": iid, "status": -70410]) // Invalid value
                     continue
                 }
 
+                let previousValue = ch.value
                 setCharacteristicValue(typed, for: cid)
+                var finalValue = typed
                 if let handler = writeHandlers[cid] {
                     responseValue = await handler(cid, typed, session)
                     if let responseValue {
                         // Store handler-computed response (e.g. SetupEndpoints / SetupDataStreamTransport reply TLV)
                         // so a subsequent GET reads the accessory response rather than the request.
                         setCharacteristicValue(responseValue, for: cid)
+                        finalValue = responseValue
                     }
+                }
+
+                if ch.supportsEvents,
+                   previousValue != finalValue,
+                   let eventData = try? JSONSerialization.data(
+                       withJSONObject: [
+                           "characteristics": [
+                               [
+                                   "aid": aid,
+                                   "iid": iid,
+                                   "value": finalValue.toJSONObject(),
+                               ],
+                           ],
+                       ],
+                       options: []
+                   )
+                {
+                    changedEvents.append((id: cid, payload: eventData))
                 }
             }
 
@@ -537,17 +595,27 @@ public actor HAPAccessoryDatabase {
             return PutCharacteristicsOutcome(
                 response: .noContent,
                 eventSubscriptionsToAdd: addEV,
-                eventSubscriptionsToRemove: removeEV
+                eventSubscriptionsToRemove: removeEV,
+                changedEvents: changedEvents,
+                errorDescriptions: errorDescriptions
             )
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: ["characteristics": statusEntries]) else {
-            return PutCharacteristicsOutcome(response: .internalError, eventSubscriptionsToAdd: [], eventSubscriptionsToRemove: [])
+            return PutCharacteristicsOutcome(
+                response: .internalError,
+                eventSubscriptionsToAdd: [],
+                eventSubscriptionsToRemove: [],
+                changedEvents: changedEvents,
+                errorDescriptions: errorDescriptions
+            )
         }
         return PutCharacteristicsOutcome(
             response: .hapJSON(data, statusCode: hasError ? 207 : 200, reason: hasError ? "Multi-Status" : "OK"),
             eventSubscriptionsToAdd: addEV,
-            eventSubscriptionsToRemove: removeEV
+            eventSubscriptionsToRemove: removeEV,
+            changedEvents: changedEvents,
+            errorDescriptions: errorDescriptions
         )
     }
 
@@ -679,6 +747,7 @@ public actor HAPAccessoryDatabase {
                       lc.type == rc.type,
                       lc.perms == rc.perms,
                       lc.format == rc.format,
+                      lc.unit == rc.unit,
                       lc.maxLen == rc.maxLen,
                       lc.minValue == rc.minValue,
                       lc.maxValue == rc.maxValue,

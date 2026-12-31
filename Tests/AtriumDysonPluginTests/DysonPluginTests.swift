@@ -342,13 +342,44 @@ struct DysonPluginTests {
         let acc = try #require(dysonAcc)
         #expect(acc.name == "Master HP7C")
         #expect(acc.category == .airPurifier)
-        #expect(acc.services.contains(where: { $0.kind == .airPurifier }))
-        #expect(acc.services.contains(where: { $0.kind == .heaterCooler }))
+        #expect(acc.services.contains(where: { $0.id == "purifier" && $0.kind == .airPurifier }))
+        let thermoSvc = try #require(acc.services.first(where: { $0.id == "thermostat" && $0.kind == .thermostat }))
+        let targetModeCh = try #require(thermoSvc.characteristics.first(where: { $0.kind == .targetHeatingCoolingState }))
+        #expect(targetModeCh.validValues == [0, 1]) // Off / Heat only; Cool uses AirPurifier slider
         #expect(acc.services.contains(where: { $0.kind == .airQualitySensor }))
         #expect(acc.services.contains(where: { $0.kind == .temperatureSensor }))
         #expect(acc.services.contains(where: { $0.kind == .humiditySensor }))
         #expect(acc.services.contains(where: { $0.id == "nightmode" && $0.kind == .switch }))
         #expect(acc.services.contains(where: { $0.id == "jetfocus" && $0.kind == .switch }))
+
+        // While in Cool mode (hmod=OFF initially), changing targetTemperature must NOT enable the heater
+        await engine.writeCharacteristicFromUI(
+            pluginID: "dev.atrium.dyson",
+            accessoryID: acc.accessoryID,
+            serviceID: "thermostat",
+            characteristic: .targetTemperature,
+            value: .double(25.0)
+        )
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(sentCommands.withLock { $0 }.contains(where: { $0.contains("\"hmax\"") }) == false)
+
+        // Switch Thermostat to Heat mode -> sends atomic STATE-SET with hmod=HEAT & fpwr=ON
+        await engine.writeCharacteristicFromUI(
+            pluginID: "dev.atrium.dyson",
+            accessoryID: acc.accessoryID,
+            serviceID: "thermostat",
+            characteristic: .targetHeatingCoolingState,
+            value: .int(1)
+        )
+
+        // Now in Heat mode, changing targetTemperature sends hmax
+        await engine.writeCharacteristicFromUI(
+            pluginID: "dev.atrium.dyson",
+            accessoryID: acc.accessoryID,
+            serviceID: "thermostat",
+            characteristic: .targetTemperature,
+            value: .double(24.0)
+        )
 
         // Toggle Night Mode ON via HomeKit UI write -> sends STATE-SET {"nmod":"ON"}
         await engine.writeCharacteristicFromUI(
@@ -361,6 +392,8 @@ struct DysonPluginTests {
 
         try await Task.sleep(for: .milliseconds(80))
         let cmds = sentCommands.withLock { $0 }
+        #expect(cmds.contains(where: { $0.contains("\"hmod\":\"HEAT\"") && $0.contains("\"fpwr\":\"ON\"") }))
+        #expect(cmds.contains(where: { $0.contains("\"hmax\":\"2972\"") }))
         #expect(cmds.contains(where: { $0.contains("\"nmod\":\"ON\"") }))
 
         await engine.stop()

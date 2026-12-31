@@ -630,7 +630,7 @@ public actor AtriumDysonPlugin: AtriumPlugin {
             }
         }
 
-        // Push live AirPurifier characteristics
+        // Push live AirPurifier characteristics (primary service on all Dyson models)
         await context.updateCharacteristic(accessoryID: accID, serviceID: "purifier", characteristic: .active, value: .int(state.isOn ? 1 : 0), forceNotify: false)
         await context.updateCharacteristic(accessoryID: accID, serviceID: "purifier", characteristic: .currentAirPurifierState, value: .int(state.hapCurrentAirPurifierState), forceNotify: false)
         await context.updateCharacteristic(accessoryID: accID, serviceID: "purifier", characteristic: .targetAirPurifierState, value: .int(state.hapTargetAirPurifierState), forceNotify: false)
@@ -640,11 +640,14 @@ public actor AtriumDysonPlugin: AtriumPlugin {
         await context.updateCharacteristic(accessoryID: accID, serviceID: "purifier", characteristic: .filterChangeIndication, value: .int(state.effectiveFilterLifePercent <= 10 ? 1 : 0), forceNotify: false)
 
         if exposeHeater {
-            await context.updateCharacteristic(accessoryID: accID, serviceID: "heater", characteristic: .active, value: .int(state.isOn ? 1 : 0), forceNotify: false)
-            await context.updateCharacteristic(accessoryID: accID, serviceID: "heater", characteristic: .currentHeaterCoolerState, value: .int(state.hapCurrentHeaterCoolerState), forceNotify: false)
-            await context.updateCharacteristic(accessoryID: accID, serviceID: "heater", characteristic: .targetHeaterCoolerState, value: .int(state.hapTargetHeaterCoolerState), forceNotify: false)
-            await context.updateCharacteristic(accessoryID: accID, serviceID: "heater", characteristic: .currentTemperature, value: .double(state.temperatureCelsius ?? 21.0), forceNotify: false)
-            await context.updateCharacteristic(accessoryID: accID, serviceID: "heater", characteristic: .heatingThresholdTemperature, value: .double(state.heatTargetCelsius), forceNotify: false)
+            // Secondary Thermostat (Off / Heat only) paired with AirPurifier on Hot+Cool models
+            await context.updateCharacteristic(accessoryID: accID, serviceID: "thermostat", characteristic: .currentHeatingCoolingState, value: .int(state.hapCurrentHeatingCoolingState), forceNotify: false)
+            await context.updateCharacteristic(accessoryID: accID, serviceID: "thermostat", characteristic: .targetHeatingCoolingState, value: .int(state.hapTargetHeatingCoolingState), forceNotify: false)
+            await context.updateCharacteristic(accessoryID: accID, serviceID: "thermostat", characteristic: .currentTemperature, value: .double(state.temperatureCelsius ?? 21.0), forceNotify: false)
+            await context.updateCharacteristic(accessoryID: accID, serviceID: "thermostat", characteristic: .targetTemperature, value: .double(state.hapThermostatTargetCelsius), forceNotify: false)
+            if let hum = state.humidityPercent {
+                await context.updateCharacteristic(accessoryID: accID, serviceID: "thermostat", characteristic: .currentRelativeHumidity, value: .double(hum), forceNotify: false)
+            }
         }
 
         if exposeAQ {
@@ -708,18 +711,21 @@ public actor AtriumDysonPlugin: AtriumPlugin {
         ]
 
         if exposeHeater {
+            // Secondary Thermostat (Off / Heat only) paired with primary AirPurifier so all Dyson fans
+            // share the same Air Purifier icon while Hot+Cool models gain a dedicated Heat temperature dial.
             services.append(
                 ServiceDescriptor(
-                    id: "heater",
-                    kind: .heaterCooler,
+                    id: "thermostat",
+                    kind: .thermostat,
                     displayName: "\(dev.name) Heater",
                     isPrimary: false,
                     characteristics: [
-                        CharacteristicDescriptor(kind: .active, format: .uint8, permissions: [.read, .write, .events], initialValue: .int(state.isOn ? 1 : 0), minValue: 0, maxValue: 1, minStep: 1, validValues: [0, 1]),
-                        CharacteristicDescriptor(kind: .currentHeaterCoolerState, format: .uint8, permissions: [.read, .events], initialValue: .int(state.hapCurrentHeaterCoolerState), minValue: 0, maxValue: 3, minStep: 1, validValues: [0, 1, 2, 3]),
-                        CharacteristicDescriptor(kind: .targetHeaterCoolerState, format: .uint8, permissions: [.read, .write, .events], initialValue: .int(state.hapTargetHeaterCoolerState), minValue: 1, maxValue: 2, minStep: 1, validValues: [1, 2]),
+                        CharacteristicDescriptor(kind: .currentHeatingCoolingState, format: .uint8, permissions: [.read, .events], initialValue: .int(state.hapCurrentHeatingCoolingState), minValue: 0, maxValue: 1, minStep: 1, validValues: [0, 1]),
+                        CharacteristicDescriptor(kind: .targetHeatingCoolingState, format: .uint8, permissions: [.read, .write, .events], initialValue: .int(state.hapTargetHeatingCoolingState), minValue: 0, maxValue: 1, minStep: 1, validValues: [0, 1]),
                         CharacteristicDescriptor(kind: .currentTemperature, format: .float, permissions: [.read, .events], initialValue: .double(state.temperatureCelsius ?? 21.0), minValue: -10, maxValue: 60, minStep: 0.1),
-                        CharacteristicDescriptor(kind: .heatingThresholdTemperature, format: .float, permissions: [.read, .write, .events], initialValue: .double(state.heatTargetCelsius), minValue: 1, maxValue: 37, minStep: 1),
+                        CharacteristicDescriptor(kind: .targetTemperature, format: .float, permissions: [.read, .write, .events], initialValue: .double(state.hapThermostatTargetCelsius), minValue: 10, maxValue: 37, minStep: 0.1),
+                        CharacteristicDescriptor(kind: .temperatureDisplayUnits, format: .uint8, permissions: [.read, .write, .events], initialValue: .int(1), minValue: 0, maxValue: 1, minStep: 1, validValues: [0, 1]),
+                        CharacteristicDescriptor(kind: .currentRelativeHumidity, format: .float, permissions: [.read, .events], initialValue: .double(state.humidityPercent ?? 45.0), minValue: 0, maxValue: 100, minStep: 1),
                     ]
                 )
             )
@@ -827,23 +833,128 @@ public actor AtriumDysonPlugin: AtriumPlugin {
 
         do {
             switch (serviceID, characteristic) {
+            case ("thermostat", .targetHeatingCoolingState):
+                guard let raw = value.intValue else { return nil }
+                let clamped = raw == 1 ? 1 : 0
+                let label = clamped == 1 ? "Heat" : "Off"
+                await context.log(.info, "HomeKit -> Dyson '\(storedDevices[serial]?.name ?? serial)' mode = \(label)")
+                try await client.setThermostatMode(clamped)
+                if var st = states[serial] {
+                    if clamped == 1 {
+                        st.isOn = true
+                        st.isAutoMode = false
+                        st.isHeatModeEnabled = true
+                    } else {
+                        st.isOn = false
+                        st.isHeatModeEnabled = false
+                    }
+                    states[serial] = st
+                }
+                return .int(clamped)
+
+            case ("thermostat", .targetTemperature):
+                guard let celsius = value.doubleValue else { return nil }
+                let currentState = states[serial]
+                guard currentState?.isHeatModeEnabled == true else {
+                    return .double(currentState?.hapThermostatTargetCelsius ?? celsius)
+                }
+                await context.log(.info, "HomeKit -> Dyson '\(storedDevices[serial]?.name ?? serial)' target = \(String(format: "%.1f°C", celsius))")
+                try await client.setHeatTarget(celsius: celsius)
+                return .double(celsius)
+
+            case ("thermostat", .temperatureDisplayUnits):
+                return value
+
+            case ("fan", .active):
+                guard let raw = value.intValue else { return nil }
+                try await client.setPower(raw == 1)
+                if var st = states[serial] {
+                    if raw == 0 {
+                        st.isOn = false
+                        st.isHeatModeEnabled = false
+                    } else if !st.isOn {
+                        st.isOn = true
+                        st.isHeatModeEnabled = false
+                    }
+                    states[serial] = st
+                }
+                return .int(raw)
+
+            case ("fan", .rotationSpeed):
+                guard let pct = value.doubleValue else { return nil }
+                if pct <= 0 {
+                    try await client.setPower(false)
+                    if var st = states[serial] {
+                        st.isOn = false
+                        st.isHeatModeEnabled = false
+                        states[serial] = st
+                    }
+                } else {
+                    let speed = min(max(Int((pct / 10.0).rounded()), 1), 10)
+                    try await client.setFanSpeed(speed)
+                    if var st = states[serial] {
+                        if !st.isOn {
+                            st.isHeatModeEnabled = false
+                        }
+                        st.isOn = true
+                        st.isAutoMode = false
+                        st.fanSpeed = speed
+                        states[serial] = st
+                    }
+                }
+                return .double(pct)
+
+            case ("fan", .swingMode):
+                guard let raw = value.intValue else { return nil }
+                try await client.setOscillation(raw == 1)
+                return .int(raw)
+
             case ("purifier", .active):
                 guard let raw = value.intValue else { return nil }
                 try await client.setPower(raw == 1)
+                if var st = states[serial] {
+                    if raw == 0 {
+                        st.isOn = false
+                        st.isHeatModeEnabled = false
+                    } else if !st.isOn {
+                        st.isOn = true
+                        st.isHeatModeEnabled = false
+                    }
+                    states[serial] = st
+                }
                 return .int(raw)
 
             case ("purifier", .targetAirPurifierState):
                 guard let raw = value.intValue else { return nil }
                 try await client.setAutoMode(raw == 1)
+                if var st = states[serial] {
+                    st.isAutoMode = (raw == 1)
+                    if raw == 1 { st.isOn = true }
+                    states[serial] = st
+                }
                 return .int(raw)
 
             case ("purifier", .rotationSpeed):
                 guard let pct = value.doubleValue else { return nil }
                 if pct <= 0 {
                     try await client.setPower(false)
+                    if var st = states[serial] {
+                        st.isOn = false
+                        st.isHeatModeEnabled = false
+                        states[serial] = st
+                    }
                 } else {
                     let speed = min(max(Int((pct / 10.0).rounded()), 1), 10)
                     try await client.setFanSpeed(speed)
+                    if var st = states[serial] {
+                        if !st.isOn {
+                            st.isHeatModeEnabled = false
+                        }
+                        st.isOn = true
+                        st.isAutoMode = false
+                        st.fanSpeed = speed
+                        states[serial] = st
+                    }
                 }
                 return .double(pct)
 

@@ -422,4 +422,78 @@ struct AtriumEngineTests {
 
         await engine.stop()
     }
+
+    @Test("AccessoryIDRegistry persists stable bridge ports and suppresses spurious c# bumps on identical restart")
+    func stablePortAndSignaturePersistence() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("atrium-port-sig-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let mapURL = tmpDir.appendingPathComponent("accessory-map.json")
+
+        let reg1 = AccessoryIDRegistry(fileURL: mapURL)
+        await reg1.recordPort(54321, forBridgeID: "child-dev.atrium.nest-default")
+        let changedFirst = await reg1.updateAccessorySignature(
+            bridgeID: "child-dev.atrium.nest-default",
+            accessoryKey: "dev.atrium.nest:t1",
+            signature: "aid=2|S:10:4A"
+        )
+        #expect(changedFirst == true)
+
+        // Reload from disk (simulating Atrium restart)
+        let reg2 = AccessoryIDRegistry(fileURL: mapURL)
+        let port = await reg2.preferredPort(forBridgeID: "child-dev.atrium.nest-default")
+        #expect(port == 54321)
+
+        // Identical structure -> no c# bump needed
+        let changedSame = await reg2.updateAccessorySignature(
+            bridgeID: "child-dev.atrium.nest-default",
+            accessoryKey: "dev.atrium.nest:t1",
+            signature: "aid=2|S:10:4A"
+        )
+        #expect(changedSame == false)
+
+        // Genuine structural change -> triggers c# bump
+        let changedDiff = await reg2.updateAccessorySignature(
+            bridgeID: "child-dev.atrium.nest-default",
+            accessoryKey: "dev.atrium.nest:t1",
+            signature: "aid=2|S:10:4A|S:21:40"
+        )
+        #expect(changedDiff == true)
+    }
+
+    @Test("SDKToHAPMapper emits HAP R2 units and PUT /characteristics produces cross-controller change events")
+    func thermostatUnitMetadataAndPutChangedEvents() async throws {
+        #expect(SDKToHAPMapper.unit(.currentTemperature) == .celsius)
+        #expect(SDKToHAPMapper.unit(.targetTemperature) == .celsius)
+        #expect(SDKToHAPMapper.unit(.coolingThresholdTemperature) == .celsius)
+        #expect(SDKToHAPMapper.unit(.heatingThresholdTemperature) == .celsius)
+        #expect(SDKToHAPMapper.unit(.currentRelativeHumidity) == .percentage)
+        #expect(SDKToHAPMapper.unit(.rotationSpeed) == .percentage)
+
+        let targetTemp = HAPCharacteristic(
+            iid: 15,
+            type: HAPUUID.targetTemperature,
+            perms: [.pairedRead, .pairedWrite, .events],
+            format: .float,
+            value: .float(21.0),
+            unit: .celsius,
+            minValue: 10.0,
+            maxValue: 32.2,
+            minStep: 0.1
+        )
+        let jsonObj = targetTemp.toJSONObject()
+        #expect(jsonObj["unit"] as? String == "celsius")
+
+        let db = HAPAccessoryDatabase(accessories: [
+            HAPAccessory(aid: 3, services: [
+                HAPService(iid: 10, type: HAPUUID.thermostat, isPrimary: true, characteristics: [targetTemp]),
+            ]),
+        ])
+        let body = Data(#"{"characteristics":[{"aid":3,"iid":15,"value":22.5}]}"#.utf8)
+        let outcome = await db.handlePutCharacteristics(body: body)
+        #expect(outcome.response.statusCode == 204)
+        #expect(outcome.errorDescriptions.isEmpty)
+        #expect(outcome.changedEvents.count == 1)
+        #expect(outcome.changedEvents.first?.id == HAPCharacteristicID(aid: 3, iid: 15))
+    }
 }

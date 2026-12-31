@@ -472,13 +472,6 @@ public actor AtriumNestPlugin: AtriumPlugin {
             value: .double(t.hapCurrentRelativeHumidity),
             forceNotify: false
         )
-        await context.updateCharacteristic(
-            accessoryID: accID,
-            serviceID: "thermostat",
-            characteristic: .statusActive,
-            value: .bool(t.isOnline),
-            forceNotify: false
-        )
 
         if exposeFan {
             await context.updateCharacteristic(
@@ -591,12 +584,6 @@ public actor AtriumNestPlugin: AtriumPlugin {
                         minValue: 0,
                         maxValue: 100,
                         minStep: 1
-                    ),
-                    CharacteristicDescriptor(
-                        kind: .statusActive,
-                        format: .bool,
-                        permissions: [.read, .events],
-                        initialValue: .bool(t.isOnline)
                     ),
                 ]
             ),

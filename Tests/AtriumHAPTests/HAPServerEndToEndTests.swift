@@ -207,6 +207,39 @@ struct HAPServerEndToEndTests {
         #expect(eventChars.count == 1)
         #expect(eventChars[0]["value"] as? Bool == true)
 
+        // --- 7b. HAP R2 §6.7.2.4 Timed Write (PUT /prepare + PUT /characteristics with high-bit UInt64 pid) ---
+        let highBitPID: UInt64 = 17_375_809_644_156_931_567 // > Int64.max to verify exact 64-bit decoding
+        let prepareBody = Data(#"{"ttl":5000,"pid":\#(highBitPID)}"#.utf8)
+        let prepareResp = try await client.sendEncryptedHTTP(
+            method: "PUT",
+            path: "/prepare",
+            contentType: "application/hap+json",
+            body: prepareBody
+        )
+        #expect(prepareResp.statusCode == 200)
+        let prepareJSON = try #require(try JSONSerialization.jsonObject(with: prepareResp.body) as? [String: Any])
+        #expect(prepareJSON["status"] as? Int == 0)
+
+        let timedWriteBody = Data(#"{"characteristics":[{"aid":1,"iid":2,"value":true}],"pid":\#(highBitPID)}"#.utf8)
+        let timedWriteResp = try await client.sendEncryptedHTTP(
+            method: "PUT",
+            path: "/characteristics",
+            contentType: "application/hap+json",
+            body: timedWriteBody
+        )
+        #expect(timedWriteResp.statusCode == 204)
+
+        // Reusing a consumed/unknown PID must be rejected with HAP status -70410
+        let stalePIDResp = try await client.sendEncryptedHTTP(
+            method: "PUT",
+            path: "/characteristics",
+            contentType: "application/hap+json",
+            body: timedWriteBody
+        )
+        #expect(stalePIDResp.statusCode == 200)
+        let staleJSON = try #require(try JSONSerialization.jsonObject(with: stalePIDResp.body) as? [String: Any])
+        #expect(staleJSON["status"] as? Int == -70410)
+
         // --- 8. Encrypted POST /pairings (removePairing) ---
         let removeReq = HAPTLV8.encode([
             HAPTLVItem(tag: .state, uint8: 0x01),

@@ -257,6 +257,22 @@ public struct DysonDeviceState: Sendable, Equatable {
         isHeatModeEnabled ? 1 : 2
     }
 
+    /// HAP `CurrentHeatingCoolingState` for heater-only `Thermostat` UI: `0`=Off/Idle, `1`=Heating.
+    public var hapCurrentHeatingCoolingState: Int {
+        (isOn && isHeatModeEnabled && isActivelyHeating) ? 1 : 0
+    }
+
+    /// HAP `TargetHeatingCoolingState` for heater-only `Thermostat` UI: `0`=Off (or Cool fan), `1`=Heat.
+    public var hapTargetHeatingCoolingState: Int {
+        (isOn && isHeatModeEnabled) ? 1 : 0
+    }
+
+    /// Heat target clamped to HAP `Thermostat` range (`10.0...37.0°C`).
+    public var hapThermostatTargetCelsius: Double {
+        let clamped = min(max(heatTargetCelsius, 10.0), 37.0)
+        return (clamped * 10.0).rounded() / 10.0
+    }
+
     /// Rotation speed percentage (`0...100`) for Apple Home slider.
     public var hapRotationSpeedPercent: Double {
         if !isOn { return 0 }
