@@ -61,6 +61,7 @@ public actor AtriumProtectPlugin: AtriumPlugin {
     private var protectClient: ProtectClient?
     private var workers: [String: ProtectCameraWorker] = [:]
     private var eventTask: Task<Void, Never>?
+    private var deviceEventTask: Task<Void, Never>?
     private var telemetryTask: Task<Void, Never>?
 
     public init() {}
@@ -77,6 +78,9 @@ public actor AtriumProtectPlugin: AtriumPlugin {
 
         eventTask?.cancel()
         eventTask = nil
+
+        deviceEventTask?.cancel()
+        deviceEventTask = nil
 
         for worker in workers.values {
             await worker.stop()
@@ -178,6 +182,17 @@ public actor AtriumProtectPlugin: AtriumPlugin {
             await worker.applyPreference(pref)
             await publishDeviceSummaries(context: context)
             return .success("\(enabled ? "Enabled" : "Disabled") Smart AI sensors on \(pref.displayName).")
+
+        case "setCameraStatusLight":
+            guard let cameraID = payload["deviceId"]?.stringValue ?? payload["cameraId"]?.stringValue,
+                  let enabled = payload["enabled"]?.boolValue,
+                  let worker = workers[cameraID]
+            else {
+                return .failure("Missing deviceId or enabled flag.")
+            }
+            let confirmed = try await worker.setStatusLight(enabled)
+            await publishDeviceSummaries(context: context)
+            return .success("Status light on \(worker.camera.name) turned \(confirmed ? "ON" : "OFF").")
 
         case "enableRTSPSStreams":
             guard let cameraID = payload["deviceId"]?.stringValue ?? payload["cameraId"]?.stringValue,
@@ -350,6 +365,20 @@ public actor AtriumProtectPlugin: AtriumPlugin {
                 }
             }
         }
+
+        deviceEventTask?.cancel()
+        deviceEventTask = Task { [weak self] in
+            do {
+                for try await event in client.subscribeDeviceUpdates() {
+                    guard !Task.isCancelled, let self else { break }
+                    await self.dispatchProtectEvent(event)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    await context.log(.warning, "Protect device update stream ended: \(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     private func startTelemetryLoop(context: any PluginContext) {
@@ -370,6 +399,7 @@ public actor AtriumProtectPlugin: AtriumPlugin {
         case .doorbellRing(let id, _): cameraID = id
         case .smartDetection(let id, _, _): cameraID = id
         case .cameraConnectivityChanged(let id, _, _): cameraID = id
+        case .statusLightChanged(let id, _, _): cameraID = id
         case .other(_, let id, _, _): cameraID = id
         }
         guard let cameraID, let worker = workers[cameraID] else { return }

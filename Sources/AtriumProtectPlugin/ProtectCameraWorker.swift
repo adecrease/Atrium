@@ -132,6 +132,7 @@ public actor ProtectCameraWorker {
     private var lastError: String?
     private var isMotionActive = false
     private var lastMotionAt: Date?
+    private var statusLightEnabled: Bool
     private var activeSmartDetections: Set<String> = []
     private var smartDetectResetTasks: [String: Task<Void, Never>] = [:]
 
@@ -151,7 +152,20 @@ public actor ProtectCameraWorker {
         self.protectClient = protectClient
         self.rtspTLSPolicy = rtspTLSPolicy
         self.context = context
+        self.statusLightEnabled = camera.statusLightEnabled ?? true
         self.state = preference.isEnabled ? .stopped : .disabled
+    }
+
+    /// Toggles the camera's physical status LED via UniFi Protect Integration API (`PATCH /v1/cameras/{id}`)
+    /// and syncs the updated state to Apple Home (`CameraOperatingModeIndicator`).
+    @discardableResult
+    public func setStatusLight(_ enabled: Bool) async throws -> Bool {
+        let updated = try await protectClient.setStatusLight(cameraID: camera.id, enabled: enabled)
+        let confirmed = updated.statusLightEnabled ?? enabled
+        statusLightEnabled = confirmed
+        await cameraHandle?.setStatusLight(confirmed)
+        await context.log(.info, "Set status light on '\(preference.displayName)' -> \(confirmed ? "ON" : "OFF")")
+        return confirmed
     }
 
     public func updateAvailableStreams(_ streams: ProtectRTSPSStreams) {
@@ -351,6 +365,10 @@ public actor ProtectCameraWorker {
                 }
             }
 
+        case .statusLightChanged(_, let enabled, _):
+            statusLightEnabled = enabled
+            await cameraHandle?.setStatusLight(enabled)
+
         default:
             break
         }
@@ -438,6 +456,13 @@ public actor ProtectCameraWorker {
                 label: "Smart AI Sensors",
                 isOn: preference.exposeSmartDetectSensors,
                 actionID: "setCameraSmartSensors",
+                payloadKey: "enabled"
+            ),
+            .toggle(
+                id: "led-\(camera.id)",
+                label: "Status Light",
+                isOn: statusLightEnabled,
+                actionID: "setCameraStatusLight",
                 payloadKey: "enabled"
             ),
         ]
@@ -547,10 +572,24 @@ public actor ProtectCameraWorker {
             smartDetectSensorTypes: resolvedSmartDetectSensorTypes(),
             onLiveStreamActiveChanged: { [weak self] count in
                 await self?.handleLiveStreamActiveChanged(count)
+            },
+            initialStatusLightOn: statusLightEnabled,
+            onStatusLightChanged: { [weak self] isOn in
+                guard let self else { return nil }
+                do {
+                    return try await self.setStatusLight(isOn)
+                } catch {
+                    await self.context.log(.warning, "Failed to set status light on '\(self.preference.displayName)': \(error.localizedDescription)")
+                    return await self.currentStatusLightState()
+                }
             }
         )
 
         self.cameraHandle = try await context.registerCameraAccessory(descriptor)
+    }
+
+    private func currentStatusLightState() -> Bool {
+        statusLightEnabled
     }
 
     private func startWatchdog(rawURL: String) {

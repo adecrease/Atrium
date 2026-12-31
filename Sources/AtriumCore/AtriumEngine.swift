@@ -28,6 +28,9 @@ public struct AtriumEngineSnapshot: Sendable, Equatable {
     public let mainBridgePort: UInt16?
     public let temperatureUnit: TemperatureDisplayUnit
     public let preventSystemSleep: Bool
+    public let webDashboardEnabled: Bool
+    public let webDashboardPort: UInt16
+    public let webDashboardBindAllInterfaces: Bool
     public let isRunning: Bool
     public let plugins: [PluginRuntimeSnapshot]
     public let bridges: [BridgeRuntimeSnapshot]
@@ -48,6 +51,9 @@ public struct AtriumEngineSnapshot: Sendable, Equatable {
         mainBridgePort: nil,
         temperatureUnit: .fahrenheit,
         preventSystemSleep: true,
+        webDashboardEnabled: true,
+        webDashboardPort: 8581,
+        webDashboardBindAllInterfaces: true,
         isRunning: false,
         plugins: [],
         bridges: [],
@@ -462,6 +468,26 @@ public actor AtriumEngine {
         )
     }
 
+    /// Updates Web Dashboard settings (enabled, TCP port, LAN/VPN vs loopback binding) and persists `config.json`.
+    public func updateWebDashboardConfig(
+        enabled: Bool,
+        port: UInt16,
+        bindAllInterfaces: Bool
+    ) async throws {
+        let clampedPort = max(UInt16(1024), port)
+        config.webDashboardEnabled = enabled
+        config.webDashboardPort = clampedPort
+        config.webDashboardBindAllInterfaces = bindAllInterfaces
+        try await configStore.save(config)
+        await logHub.log(
+            source: "web",
+            level: .info,
+            message: enabled
+                ? "Web Dashboard configured on \(bindAllInterfaces ? "0.0.0.0" : "127.0.0.1"):\(clampedPort)"
+                : "Web Dashboard disabled"
+        )
+    }
+
     /// Updates Main Bridge display name and/or optional fixed TCP port (`nil` = automatic ephemeral port).
     public func updateMainBridgeConfig(name: String, port: UInt16?) async throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -612,6 +638,9 @@ public actor AtriumEngine {
             mainBridgePort: config.mainBridgePort,
             temperatureUnit: config.temperatureUnit,
             preventSystemSleep: config.preventSystemSleep,
+            webDashboardEnabled: config.webDashboardEnabled,
+            webDashboardPort: config.webDashboardPort,
+            webDashboardBindAllInterfaces: config.webDashboardBindAllInterfaces,
             isRunning: isRunning,
             plugins: pluginSnaps,
             bridges: bridges,

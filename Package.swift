@@ -20,6 +20,7 @@ let package = Package(
         .library(name: "AtriumSDK", targets: ["AtriumSDK"]),
         .library(name: "AtriumIPC", targets: ["AtriumIPC"]),
         .library(name: "AtriumCore", targets: ["AtriumCore"]),
+        .library(name: "AtriumWeb", targets: ["AtriumWeb"]),
         .library(name: "AtriumProtectPlugin", targets: ["AtriumProtectPlugin"]),
         .library(name: "AtriumConcord4Plugin", targets: ["AtriumConcord4Plugin"]),
         .library(name: "AtriumNestPlugin", targets: ["AtriumNestPlugin"]),
@@ -71,6 +72,16 @@ let package = Package(
                 "AtriumMatter",
                 "AtriumMedia",
                 "AtriumIPC",
+            ]
+        ),
+
+        // Built-in pure-Swift Web Dashboard HTTP/SSE server & SPA assets
+        .target(
+            name: "AtriumWeb",
+            dependencies: [
+                "AtriumCore",
+                "AtriumSDK",
+                "AtriumHAP",
             ]
         ),
 
@@ -173,6 +184,7 @@ let package = Package(
             name: "AtriumApp",
             dependencies: [
                 "AtriumCore",
+                "AtriumWeb",
                 "AtriumSDK",
                 "AtriumHAP",
                 "AtriumProtectPlugin",
@@ -215,6 +227,15 @@ let package = Package(
                 "AtriumSDK",
                 "AtriumHAP",
                 "AtriumMedia",
+            ]
+        ),
+        .testTarget(
+            name: "AtriumWebTests",
+            dependencies: [
+                "AtriumWeb",
+                "AtriumCore",
+                "AtriumSDK",
+                "AtriumHAP",
             ]
         ),
         .testTarget(

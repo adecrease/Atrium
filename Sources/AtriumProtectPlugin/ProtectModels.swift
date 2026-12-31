@@ -185,6 +185,7 @@ public struct ProtectCamera: Sendable, Codable, Equatable, Identifiable {
     public let isConnected: Bool
     public let isDoorbell: Bool
     public let videoCodec: String?
+    public let statusLightEnabled: Bool?
     public let featureFlags: ProtectCameraFeatureFlags?
     public let channels: [ProtectStreamChannel]
 
@@ -197,6 +198,7 @@ public struct ProtectCamera: Sendable, Codable, Equatable, Identifiable {
         isConnected: Bool,
         isDoorbell: Bool,
         videoCodec: String? = nil,
+        statusLightEnabled: Bool? = nil,
         featureFlags: ProtectCameraFeatureFlags? = nil,
         channels: [ProtectStreamChannel] = []
     ) {
@@ -208,6 +210,7 @@ public struct ProtectCamera: Sendable, Codable, Equatable, Identifiable {
         self.isConnected = isConnected
         self.isDoorbell = isDoorbell
         self.videoCodec = videoCodec
+        self.statusLightEnabled = statusLightEnabled
         self.featureFlags = featureFlags
         self.channels = channels
     }
@@ -247,5 +250,6 @@ public enum ProtectEvent: Sendable, Equatable {
     case doorbellRing(cameraID: String, timestamp: Date)
     case smartDetection(cameraID: String, types: [String], timestamp: Date)
     case cameraConnectivityChanged(cameraID: String, isConnected: Bool, timestamp: Date)
+    case statusLightChanged(cameraID: String, isEnabled: Bool, timestamp: Date)
     case other(eventType: String, deviceID: String?, action: String, timestamp: Date)
 }

@@ -50,4 +50,21 @@ struct AtriumProtectPluginTests {
         let decoded = ProtectCameraPreference.fromJSONValue(pref.toJSONValue(), fallbackName: "Fallback")
         #expect(decoded == pref)
     }
+
+    @Test("ProtectPayloadParser decodes camera ledSettings.isEnabled from REST and WebSocket device updates")
+    func cameraStatusLightParsing() throws {
+        let restJSON = Data(#"{"id":"cam-1","name":"Front Door","model":"UVC G4 Doorbell","state":"CONNECTED","ledSettings":{"isEnabled":false}}"#.utf8)
+        let cam = try ProtectPayloadParser.decodeCamera(from: restJSON)
+        #expect(cam.id == "cam-1")
+        #expect(cam.statusLightEnabled == false)
+
+        let wsJSON = Data(#"{"type":"update","item":{"id":"cam-1","modelKey":"camera","ledSettings":{"isEnabled":true}}}"#.utf8)
+        let events = try ProtectPayloadParser.parseDeviceMessage(wsJSON)
+        #expect(events.contains {
+            if case .statusLightChanged(let id, let enabled, _) = $0 {
+                return id == "cam-1" && enabled == true
+            }
+            return false
+        })
+    }
 }

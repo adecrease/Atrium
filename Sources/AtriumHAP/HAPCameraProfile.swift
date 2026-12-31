@@ -43,6 +43,7 @@ public struct HAPCameraAccessoryHandles: Sendable {
     public let doorbellID: HAPCharacteristicID?
     public let hksv: HAPCameraHKSVHandles?
     public let smartDetectMotionIDs: [String: HAPCharacteristicID]
+    public let statusLightID: HAPCharacteristicID?
 }
 
 public extension HAPAccessoryDatabase {
@@ -65,7 +66,9 @@ public extension HAPAccessoryDatabase {
         includeSpeaker: Bool = false,
         enableHKSV: Bool = true,
         audioSampleRateHz: Int? = nil,
-        smartDetectSensorTypes: [String] = []
+        smartDetectSensorTypes: [String] = [],
+        includeStatusLight: Bool = false,
+        initialStatusLightOn: Bool = true
     ) -> HAPCameraAccessoryHandles {
         var nextIID = 1
         func allocIID() -> Int {
@@ -217,6 +220,7 @@ public extension HAPAccessoryDatabase {
         // Optional HomeKit Secure Video services (CameraOperatingMode, CameraRecordingManagement,
         // and DataStreamTransportManagement).
         var hksvHandles: HAPCameraHKSVHandles?
+        var opModeServiceIndex: Int?
         if enableHKSV {
             let opModeIID = allocIID()
             let hkCameraActiveIID = allocIID()
@@ -231,6 +235,7 @@ public extension HAPAccessoryDatabase {
                     HAPCharacteristic(iid: periodicSnapsIID, type: HAPUUID.periodicSnapshotsActive, perms: [.pairedRead, .pairedWrite, .events], format: .uint8, value: .int(1), minValue: 0, maxValue: 1, minStep: 1),
                 ]
             )
+            opModeServiceIndex = services.count
             services.append(opModeService)
 
             let recServiceIID = allocIID()
@@ -312,6 +317,45 @@ public extension HAPAccessoryDatabase {
             smartDetectIDs[key] = HAPCharacteristicID(aid: 1, iid: detIID)
         }
 
+        // Optional Camera Status Light (CameraOperatingModeIndicator `21D`) allocated AFTER all
+        // prior services so existing paired camera IIDs never shift.
+        var statusLightCharID: HAPCharacteristicID?
+        if includeStatusLight {
+            let indicatorIID = allocIID()
+            let indicatorChar = HAPCharacteristic(
+                iid: indicatorIID,
+                type: HAPUUID.cameraOperatingModeIndicator,
+                perms: [.pairedRead, .pairedWrite, .events],
+                format: .uint8,
+                value: .int(initialStatusLightOn ? 1 : 0),
+                minValue: 0,
+                maxValue: 1,
+                minStep: 1
+            )
+            if let opIdx = opModeServiceIndex {
+                services[opIdx].characteristics.append(indicatorChar)
+            } else {
+                // On-demand (non-HKSV) camera: add CameraOperatingMode at the end to host the status light toggle.
+                let opModeIID = allocIID()
+                let eventSnapsIID = allocIID()
+                let hkActiveIID = allocIID()
+                let periodicSnapsIID = allocIID()
+                services.append(
+                    HAPService(
+                        iid: opModeIID,
+                        type: HAPUUID.cameraOperatingMode,
+                        characteristics: [
+                            HAPCharacteristic(iid: eventSnapsIID, type: HAPUUID.eventSnapshotsActive, perms: [.pairedRead, .pairedWrite, .events], format: .uint8, value: .int(1), minValue: 0, maxValue: 1, minStep: 1),
+                            HAPCharacteristic(iid: hkActiveIID, type: HAPUUID.homeKitCameraActive, perms: [.pairedRead, .pairedWrite, .events], format: .uint8, value: .int(1), minValue: 0, maxValue: 1, minStep: 1),
+                            HAPCharacteristic(iid: periodicSnapsIID, type: HAPUUID.periodicSnapshotsActive, perms: [.pairedRead, .pairedWrite, .events], format: .uint8, value: .int(1), minValue: 0, maxValue: 1, minStep: 1),
+                            indicatorChar,
+                        ]
+                    )
+                )
+            }
+            statusLightCharID = HAPCharacteristicID(aid: 1, iid: indicatorIID)
+        }
+
         let accessory = HAPAccessory(aid: 1, services: services)
         return HAPCameraAccessoryHandles(
             database: HAPAccessoryDatabase(accessories: [accessory]),
@@ -322,7 +366,8 @@ public extension HAPAccessoryDatabase {
             motionID: HAPCharacteristicID(aid: 1, iid: motionCharIID),
             doorbellID: doorbellCharID,
             hksv: hksvHandles,
-            smartDetectMotionIDs: smartDetectIDs
+            smartDetectMotionIDs: smartDetectIDs,
+            statusLightID: statusLightCharID
         )
     }
 }

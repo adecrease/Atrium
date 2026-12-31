@@ -120,6 +120,10 @@ public enum ProtectPayloadParser {
             events.append(.motionChanged(cameraID: item.id, isActive: isMotionDetected, timestamp: now))
         }
 
+        if let ledEnabled = item.ledSettings?.isEnabled {
+            events.append(.statusLightChanged(cameraID: item.id, isEnabled: ledEnabled, timestamp: now))
+        }
+
         return events
     }
 
@@ -143,6 +147,7 @@ private struct IntegrationCameraDTO: Decodable {
     let isOnline: Bool?
     let hasPackageCamera: Bool?
     let videoCodec: String?
+    let ledSettings: IntegrationLEDSettingsDTO?
     let featureFlags: IntegrationFeatureFlagsDTO?
     let channels: [IntegrationChannelDTO]?
 
@@ -179,10 +184,15 @@ private struct IntegrationCameraDTO: Decodable {
             isConnected: connected,
             isDoorbell: looksLikeDoorbell,
             videoCodec: videoCodec,
+            statusLightEnabled: ledSettings?.isEnabled,
             featureFlags: domainFlags,
             channels: domainChannels
         )
     }
+}
+
+private struct IntegrationLEDSettingsDTO: Decodable {
+    let isEnabled: Bool?
 }
 
 private struct IntegrationFeatureFlagsDTO: Decodable {
@@ -247,4 +257,5 @@ private struct IntegrationDeviceItemDTO: Decodable {
     let state: String?
     let isOnline: Bool?
     let isMotionDetected: Bool?
+    let ledSettings: IntegrationLEDSettingsDTO?
 }

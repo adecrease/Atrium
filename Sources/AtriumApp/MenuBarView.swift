@@ -90,6 +90,16 @@ struct MenuBarView: View {
                     NSApp.activate(ignoringOtherApps: true)
                 }
 
+                if viewModel.isWebServerRunning {
+                    MenuBarHoverRow(
+                        title: "Open Web Dashboard",
+                        systemImage: "globe",
+                        shortcutText: nil
+                    ) {
+                        viewModel.openWebDashboard()
+                    }
+                }
+
                 MenuBarHoverRow(
                     title: viewModel.isBusy ? "Restarting Hub…" : "Restart Hub",
                     systemImage: "arrow.triangle.2.circlepath",

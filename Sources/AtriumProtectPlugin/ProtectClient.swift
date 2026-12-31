@@ -96,6 +96,26 @@ public final class ProtectClient: @unchecked Sendable {
         return try ProtectPayloadParser.decodeCamera(from: data)
     }
 
+    /// Turns a camera's physical status LED on or off (`PATCH /v1/cameras/{id}` with `ledSettings.isEnabled`).
+    @discardableResult
+    public func setStatusLight(cameraID: String, enabled: Bool) async throws -> ProtectCamera {
+        struct PatchBody: Encodable {
+            struct LEDSettings: Encodable {
+                let isEnabled: Bool
+            }
+            let ledSettings: LEDSettings
+        }
+        let encodedID = try encodePathSegment(cameraID)
+        let body = try JSONEncoder().encode(PatchBody(ledSettings: .init(isEnabled: enabled)))
+        let data = try await sendREST(
+            method: "PATCH",
+            path: "/cameras/\(encodedID)",
+            body: body,
+            contentType: "application/json"
+        )
+        return try ProtectPayloadParser.decodeCamera(from: data)
+    }
+
     /// Fetches currently enabled RTSPS stream URLs (`GET /v1/cameras/{id}/rtsps-stream`).
     public func fetchRTSPSStreams(cameraID: String) async throws -> ProtectRTSPSStreams {
         let encodedID = try encodePathSegment(cameraID)

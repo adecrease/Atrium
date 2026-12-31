@@ -2,6 +2,7 @@ import AppKit
 import AtriumCore
 import AtriumProtectPlugin
 import AtriumSDK
+import AtriumWeb
 import Foundation
 import Observation
 import ServiceManagement
@@ -11,8 +12,11 @@ import UniformTypeIdentifiers
 @Observable
 final class AtriumViewModel {
     let engine: AtriumEngine
+    private(set) var webServer: AtriumWebServer!
 
     var snapshot: AtriumEngineSnapshot = .empty
+    var isWebServerRunning: Bool = false
+    var webServerPort: UInt16?
     var launchAtLogin: Bool = false
     var isBusy: Bool = false
     var bannerMessage: String?
@@ -20,6 +24,22 @@ final class AtriumViewModel {
 
     private var started = false
     private var pollTask: Task<Void, Never>?
+
+    var webDashboardURLs: [String] {
+        let port = webServerPort ?? snapshot.webDashboardPort
+        return AtriumNetworkAddresses.dashboardURLs(
+            port: port,
+            bindAllInterfaces: snapshot.webDashboardBindAllInterfaces
+        )
+    }
+
+    var primaryWebDashboardURL: URL? {
+        let port = webServerPort ?? snapshot.webDashboardPort
+        return AtriumNetworkAddresses.primaryURL(
+            port: port,
+            bindAllInterfaces: snapshot.webDashboardBindAllInterfaces
+        )
+    }
 
     var appBundlePath: String {
         Bundle.main.bundleURL.path
@@ -31,6 +51,14 @@ final class AtriumViewModel {
 
     init() {
         self.engine = AtriumEngine()
+        self.webServer = AtriumWebServer(
+            engine: engine,
+            onWebConfigChanged: { [weak self] enabled, port, bindAll in
+                await MainActor.run {
+                    self?.applyWebServerLifecycle(enabled: enabled, port: port, bindAll: bindAll)
+                }
+            }
+        )
         refreshLaunchAtLoginStatus()
     }
 
@@ -43,6 +71,11 @@ final class AtriumViewModel {
             _ = await engine.discoverExternalPlugins()
             await engine.start()
             await refreshSnapshot()
+            applyWebServerLifecycle(
+                enabled: snapshot.webDashboardEnabled,
+                port: snapshot.webDashboardPort,
+                bindAll: snapshot.webDashboardBindAllInterfaces
+            )
             startPolling()
         }
     }
@@ -60,6 +93,8 @@ final class AtriumViewModel {
     func shutdownAndQuit() {
         AtriumAppDelegate.shared?.allowTermination = true
         pollTask?.cancel()
+        webServer.stop()
+        isWebServerRunning = false
         Task {
             await engine.stop()
             NSApplication.shared.terminate(nil)
@@ -248,6 +283,66 @@ final class AtriumViewModel {
             } catch {
                 showBanner(error.localizedDescription, isError: true)
             }
+        }
+    }
+
+    func updateWebDashboardConfig(enabled: Bool, port: UInt16, bindAllInterfaces: Bool) {
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            do {
+                try await engine.updateWebDashboardConfig(
+                    enabled: enabled,
+                    port: port,
+                    bindAllInterfaces: bindAllInterfaces
+                )
+                await refreshSnapshot()
+                await reconfigureWebServer(enabled: enabled, port: port, bindAll: bindAllInterfaces)
+                if enabled {
+                    let urlText = primaryWebDashboardURL?.absoluteString ?? "http://127.0.0.1:\(port)"
+                    showBanner("Web Dashboard running at \(urlText)", isError: false)
+                } else {
+                    showBanner("Web Dashboard disabled.", isError: false)
+                }
+            } catch {
+                showBanner("Web Dashboard error: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func openWebDashboard() {
+        guard let url = primaryWebDashboardURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func applyWebServerLifecycle(enabled: Bool, port: UInt16, bindAll: Bool) {
+        Task {
+            await reconfigureWebServer(enabled: enabled, port: port, bindAll: bindAll)
+        }
+    }
+
+    private func reconfigureWebServer(enabled: Bool, port: UInt16, bindAll: Bool) async {
+        guard enabled else {
+            webServer.stop()
+            isWebServerRunning = false
+            webServerPort = nil
+            return
+        }
+        do {
+            let bound = try await webServer.start(
+                configuration: AtriumWebServer.Configuration(port: port, bindAllInterfaces: bindAll)
+            )
+            isWebServerRunning = true
+            webServerPort = bound
+        } catch {
+            isWebServerRunning = false
+            webServerPort = nil
+            await engine.logHub.log(
+                source: "web",
+                level: .error,
+                message: "Failed to start Web Dashboard on port \(port): \(error.localizedDescription)"
+            )
+            showBanner("Web Dashboard failed to bind port \(port): \(error.localizedDescription)", isError: true)
         }
     }
 

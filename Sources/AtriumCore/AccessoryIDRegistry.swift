@@ -18,6 +18,7 @@ public actor AccessoryIDRegistry {
 
     private struct RegistryFile: Codable {
         var bridges: [String: BridgeAllocation] = [:]
+        var cameraSignatures: [String: String]? = nil
     }
 
     public nonisolated let fileURL: URL?
@@ -103,5 +104,20 @@ public actor AccessoryIDRegistry {
     public func existingAID(bridgeID: String, accessoryKey: String) -> Int? {
         loadIfNeeded()
         return state.bridges[bridgeID]?.accessories[accessoryKey]?.aid
+    }
+
+    /// Records a standalone camera's structural signature and returns `true` if it changed
+    /// since the previous run (so `HAPBridgeManager` bumps `c#` once for Apple Home discovery).
+    public func updateCameraSignature(bridgeID: String, signature: String) -> Bool {
+        loadIfNeeded()
+        var sigs = state.cameraSignatures ?? [:]
+        let previous = sigs[bridgeID]
+        if previous == signature {
+            return false
+        }
+        sigs[bridgeID] = signature
+        state.cameraSignatures = sigs
+        persist()
+        return previous != nil
     }
 }

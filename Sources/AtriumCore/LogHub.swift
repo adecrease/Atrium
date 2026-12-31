@@ -93,6 +93,23 @@ public actor LogHub {
         return Array(filtered.suffix(limit))
     }
 
+    /// Returns entries appended after the entry with the given `id` (used by SSE live log streaming).
+    public func entries(after id: UUID?, limit: Int = 200) -> [AtriumLogEntry] {
+        guard let id else {
+            return Array(entries.suffix(limit))
+        }
+        guard let idx = entries.lastIndex(where: { $0.id == id }) else {
+            return Array(entries.suffix(limit))
+        }
+        let nextIndex = entries.index(after: idx)
+        guard nextIndex < entries.endIndex else { return [] }
+        let slice = entries[nextIndex...]
+        if slice.count <= limit {
+            return Array(slice)
+        }
+        return Array(slice.suffix(limit))
+    }
+
     /// Formats all in-memory log entries (or the on-disk log if present) for export.
     public func exportLogsText(includeDiskHistory: Bool = true) -> String {
         if includeDiskHistory,

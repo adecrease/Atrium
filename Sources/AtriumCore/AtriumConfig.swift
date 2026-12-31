@@ -98,6 +98,12 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
     /// When true, Atrium holds a macOS `PreventUserIdleSystemSleep` assertion while running so
     /// HomeKit/Matter bridges and remote access stay reachable (display sleep is still allowed).
     public var preventSystemSleep: Bool
+    /// Enables the built-in Web Dashboard HTTP/SSE server for remote browser access.
+    public var webDashboardEnabled: Bool
+    /// TCP port for the built-in Web Dashboard (default `8581`).
+    public var webDashboardPort: UInt16
+    /// When true, binds the Web Dashboard on all interfaces (`0.0.0.0`, LAN & VPN); when false, `127.0.0.1` only.
+    public var webDashboardBindAllInterfaces: Bool
     /// Per-plugin configuration keyed by `plugin.manifest.id`.
     public var plugins: [String: PluginInstanceConfig]
 
@@ -107,6 +113,9 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
         mainBridgePort: UInt16? = nil,
         temperatureUnit: TemperatureDisplayUnit = .fahrenheit,
         preventSystemSleep: Bool = true,
+        webDashboardEnabled: Bool = true,
+        webDashboardPort: UInt16 = 8581,
+        webDashboardBindAllInterfaces: Bool = true,
         plugins: [String: PluginInstanceConfig] = [:]
     ) {
         self.schemaVersion = schemaVersion
@@ -114,6 +123,9 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
         self.mainBridgePort = mainBridgePort
         self.temperatureUnit = temperatureUnit
         self.preventSystemSleep = preventSystemSleep
+        self.webDashboardEnabled = webDashboardEnabled
+        self.webDashboardPort = webDashboardPort
+        self.webDashboardBindAllInterfaces = webDashboardBindAllInterfaces
         self.plugins = plugins
     }
 
@@ -123,6 +135,9 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
         case mainBridgePort
         case temperatureUnit
         case preventSystemSleep
+        case webDashboardEnabled
+        case webDashboardPort
+        case webDashboardBindAllInterfaces
         case plugins
     }
 
@@ -133,6 +148,9 @@ public struct AtriumConfig: Sendable, Codable, Equatable {
         self.mainBridgePort = try container.decodeIfPresent(UInt16.self, forKey: .mainBridgePort)
         self.temperatureUnit = try container.decodeIfPresent(TemperatureDisplayUnit.self, forKey: .temperatureUnit) ?? .fahrenheit
         self.preventSystemSleep = try container.decodeIfPresent(Bool.self, forKey: .preventSystemSleep) ?? true
+        self.webDashboardEnabled = try container.decodeIfPresent(Bool.self, forKey: .webDashboardEnabled) ?? true
+        self.webDashboardPort = try container.decodeIfPresent(UInt16.self, forKey: .webDashboardPort) ?? 8581
+        self.webDashboardBindAllInterfaces = try container.decodeIfPresent(Bool.self, forKey: .webDashboardBindAllInterfaces) ?? true
         self.plugins = try container.decodeIfPresent([String: PluginInstanceConfig].self, forKey: .plugins) ?? [:]
     }
 

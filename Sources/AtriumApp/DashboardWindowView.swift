@@ -1334,6 +1334,7 @@ private struct SettingsTab: View {
     @Bindable var viewModel: AtriumViewModel
     @State private var hubNameDraft = ""
     @State private var mainPortDraft = ""
+    @State private var webPortDraft = "8581"
     @State private var includeSecretsInBackup = true
 
     var body: some View {
@@ -1406,6 +1407,89 @@ private struct SettingsTab: View {
                 }
             }
 
+            Section("Remote Web Dashboard") {
+                Toggle(
+                    "Enable Web Dashboard",
+                    isOn: Binding(
+                        get: { viewModel.snapshot.webDashboardEnabled },
+                        set: { enabled in
+                            let port = UInt16(webPortDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                                ?? viewModel.snapshot.webDashboardPort
+                            viewModel.updateWebDashboardConfig(
+                                enabled: enabled,
+                                port: port,
+                                bindAllInterfaces: viewModel.snapshot.webDashboardBindAllInterfaces
+                            )
+                        }
+                    )
+                )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        "Accessible on LAN & VPN (0.0.0.0)",
+                        isOn: Binding(
+                            get: { viewModel.snapshot.webDashboardBindAllInterfaces },
+                            set: { bindAll in
+                                let port = UInt16(webPortDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                                    ?? viewModel.snapshot.webDashboardPort
+                                viewModel.updateWebDashboardConfig(
+                                    enabled: viewModel.snapshot.webDashboardEnabled,
+                                    port: port,
+                                    bindAllInterfaces: bindAll
+                                )
+                            }
+                        )
+                    )
+                    Text("Turn on to open Atrium from your iPhone, iPad, or another Mac over your LAN or Tailscale/VPN. Turn off to restrict to localhost only (127.0.0.1).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    TextField("Web Dashboard Port", text: $webPortDraft)
+                    Button("Apply Port") {
+                        saveWebPort()
+                    }
+                    .disabled(viewModel.isBusy)
+                }
+
+                if viewModel.isWebServerRunning {
+                    LabeledContent("Status") {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(.green)
+                                .frame(width: 8, height: 8)
+                            Text("Listening on port \(viewModel.webServerPort ?? viewModel.snapshot.webDashboardPort)")
+                                .font(.caption.monospacedDigit())
+                            Button {
+                                viewModel.openWebDashboard()
+                            } label: {
+                                Label("Open in Browser", systemImage: "safari")
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    ForEach(viewModel.webDashboardURLs, id: \.self) { urlStr in
+                        HStack {
+                            Text(urlStr)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button("Copy") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(urlStr, forType: .string)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                } else if viewModel.snapshot.webDashboardEnabled {
+                    Text("Web Dashboard is starting…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("Backup & Restore") {
                 Toggle("Include saved credentials (secrets.json)", isOn: $includeSecretsInBackup)
                 Text("Backups archive config.json, accessory-map.json, HomeKit pairings, and plugin data so your Apple Home rooms, scenes, and automations survive reinstalls or hardware migrations.")
@@ -1472,6 +1556,7 @@ private struct SettingsTab: View {
         .onAppear {
             hubNameDraft = viewModel.snapshot.hubName
             mainPortDraft = viewModel.snapshot.mainBridgePort.map(String.init) ?? ""
+            webPortDraft = String(viewModel.snapshot.webDashboardPort)
         }
     }
 
@@ -1479,6 +1564,20 @@ private struct SettingsTab: View {
         let trimmedPort = mainPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = UInt16(trimmedPort)
         viewModel.updateMainBridgeConfig(name: hubNameDraft, port: port)
+    }
+
+    private func saveWebPort() {
+        let trimmed = webPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = UInt16(trimmed), port >= 1024 else {
+            viewModel.bannerIsError = true
+            viewModel.bannerMessage = "Web Dashboard port must be between 1024 and 65535."
+            return
+        }
+        viewModel.updateWebDashboardConfig(
+            enabled: viewModel.snapshot.webDashboardEnabled,
+            port: port,
+            bindAllInterfaces: viewModel.snapshot.webDashboardBindAllInterfaces
+        )
     }
 }
 

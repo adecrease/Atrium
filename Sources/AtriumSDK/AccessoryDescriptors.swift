@@ -608,6 +608,11 @@ public struct CameraAccessoryDescriptor: Sendable {
     /// Optional callback fired whenever the active Apple Home Live View viewer count changes (e.g. `0 -> 1` or `1 -> 0`),
     /// enabling on-demand RTSPS ingest for low-CPU non-HKSV cameras.
     public let onLiveStreamActiveChanged: (@Sendable (Int) async -> Void)?
+    /// Initial state of the camera's physical status LED (`nil` hides the HomeKit Camera Status Light toggle).
+    public let initialStatusLightOn: Bool?
+    /// Callback invoked when Apple Home toggles **Camera Settings → Camera Status Light** (`21D`).
+    /// Returns the confirmed state (or `nil` to keep the requested value).
+    public let onStatusLightChanged: (@Sendable (Bool) async -> Bool?)?
 
     public init(
         id: String,
@@ -629,7 +634,9 @@ public struct CameraAccessoryDescriptor: Sendable {
         fetchSnapshot: @escaping @Sendable () async throws -> Data,
         createTalkbackEndpoint: (@Sendable () async throws -> CameraTalkbackEndpoint)? = nil,
         smartDetectSensorTypes: [String] = [],
-        onLiveStreamActiveChanged: (@Sendable (Int) async -> Void)? = nil
+        onLiveStreamActiveChanged: (@Sendable (Int) async -> Void)? = nil,
+        initialStatusLightOn: Bool? = nil,
+        onStatusLightChanged: (@Sendable (Bool) async -> Bool?)? = nil
     ) {
         self.id = id
         self.name = name
@@ -651,6 +658,8 @@ public struct CameraAccessoryDescriptor: Sendable {
         self.createTalkbackEndpoint = createTalkbackEndpoint
         self.smartDetectSensorTypes = smartDetectSensorTypes
         self.onLiveStreamActiveChanged = onLiveStreamActiveChanged
+        self.initialStatusLightOn = initialStatusLightOn
+        self.onStatusLightChanged = onStatusLightChanged
     }
 }
 
@@ -660,8 +669,10 @@ public protocol CameraAccessoryHandle: Sendable {
     func setMotionDetected(_ isActive: Bool) async
     func triggerDoorbellRing() async
     func setSmartDetection(_ type: String, isActive: Bool) async
+    func setStatusLight(_ isOn: Bool) async
 }
 
 public extension CameraAccessoryHandle {
     func setSmartDetection(_ type: String, isActive: Bool) async {}
+    func setStatusLight(_ isOn: Bool) async {}
 }

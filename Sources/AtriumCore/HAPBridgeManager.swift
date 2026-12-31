@@ -139,6 +139,11 @@ public final class ManagedCameraHandle: CameraAccessoryHandle, @unchecked Sendab
         guard let cid = handles.smartDetectMotionIDs[key] else { return }
         await server.updateCharacteristic(cid, value: .bool(isActive))
     }
+
+    public func setStatusLight(_ isOn: Bool) async {
+        guard let cid = handles.statusLightID else { return }
+        await server.updateCharacteristic(cid, value: .int(isOn ? 1 : 0))
+    }
 }
 
 /// Manages all HAP-IP servers across Atrium:
@@ -529,6 +534,7 @@ public actor HAPBridgeManager {
             height: descriptor.nativeHeight,
             maxFPS: descriptor.maxFPS
         )
+        let includeStatusLight = descriptor.initialStatusLightOn != nil
         let built = HAPAccessoryDatabase.makeStandaloneCameraAccessory(
             name: descriptor.name,
             manufacturer: descriptor.manufacturer,
@@ -541,7 +547,9 @@ public actor HAPBridgeManager {
             includeSpeaker: descriptor.hasSpeaker,
             enableHKSV: descriptor.enableHKSV,
             audioSampleRateHz: descriptor.audioSampleRateHz,
-            smartDetectSensorTypes: descriptor.smartDetectSensorTypes
+            smartDetectSensorTypes: descriptor.smartDetectSensorTypes,
+            includeStatusLight: includeStatusLight,
+            initialStatusLightOn: descriptor.initialStatusLightOn ?? true
         )
 
         let fetchSnap = descriptor.fetchSnapshot
@@ -594,8 +602,27 @@ public actor HAPBridgeManager {
             hksv = controller
         }
 
+        if let statusLightCID = built.statusLightID, let onStatusLightChanged = descriptor.onStatusLightChanged {
+            await built.database.setWriteHandler(for: statusLightCID) { _, newValue in
+                let isOn: Bool
+                switch newValue {
+                case .int(let i): isOn = (i != 0)
+                case .bool(let b): isOn = b
+                default: return nil
+                }
+                if let confirmed = await onStatusLightChanged(isOn) {
+                    return .int(confirmed ? 1 : 0)
+                }
+                return .int(isOn ? 1 : 0)
+            }
+        }
+
         _ = try await server.start()
-        if wasReplacingExisting {
+        let camSig = "hksv=\(descriptor.enableHKSV);spk=\(descriptor.hasSpeaker);db=\(descriptor.isDoorbell);led=\(includeStatusLight);smart=\(descriptor.smartDetectSensorTypes.joined(separator: ","))"
+        let structureChanged = await idRegistry.updateCameraSignature(bridgeID: bridgeID, signature: camSig)
+        let pairingState = try? await store.loadState()
+        let needsInitialStatusLightBump = (pairingState?.isPaired == true) && includeStatusLight && (pairingState?.configurationNumber == 1)
+        if wasReplacingExisting || structureChanged || needsInitialStatusLightBump {
             _ = try? await server.bumpConfigurationNumberAndRefreshBonjour()
         }
 

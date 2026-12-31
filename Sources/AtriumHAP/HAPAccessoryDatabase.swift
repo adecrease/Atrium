@@ -41,6 +41,7 @@ public enum HAPUUID {
     public static let supportedAudioRecordingConfiguration = "207"
     public static let selectedCameraRecordingConfiguration = "209"
     public static let homeKitCameraActive = "21B"
+    public static let cameraOperatingModeIndicator = "21D"
     public static let eventSnapshotsActive = "223"
     public static let periodicSnapshotsActive = "225"
     public static let recordingAudioActive = "226"
