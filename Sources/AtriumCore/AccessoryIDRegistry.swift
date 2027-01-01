@@ -143,8 +143,16 @@ public actor AccessoryIDRegistry {
 
     /// True if this bridge already has persisted bridged accessories from a prior run.
     public func hasPersistedAccessories(forBridgeID bridgeID: String) -> Bool {
+        persistedAccessoryCount(forBridgeID: bridgeID) > 0
+    }
+
+    /// Number of active persisted bridged accessories expected on this bridge at startup.
+    public func persistedAccessoryCount(forBridgeID bridgeID: String) -> Int {
         loadIfNeeded()
-        return !(state.bridges[bridgeID]?.accessories.isEmpty ?? true)
+        if let sigs = state.accessorySignatures?[bridgeID], !sigs.isEmpty {
+            return sigs.count
+        }
+        return state.bridges[bridgeID]?.accessories.count ?? 0
     }
 
     /// Records the structural signature of a bridged accessory and returns `true` only if the
