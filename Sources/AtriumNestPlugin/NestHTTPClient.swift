@@ -642,6 +642,10 @@ public actor NestSDMClient {
             guard !Task.isCancelled, let self else { return }
             do {
                 try await self.flushPendingSetpoints(forDeviceID: deviceID)
+            } catch is CancellationError {
+                // Superseded by a newer slider adjustment.
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                // Superseded by a newer slider adjustment.
             } catch {
                 await self.log(.error, "Failed to execute SDM setpoint command: \(error.localizedDescription)")
             }

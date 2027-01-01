@@ -234,58 +234,44 @@ public struct NWLutronConnectionFactory: LutronConnectionFactory {
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
 
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
             let resumed = OSAllocatedUnfairLock(initialState: false)
-            group.addTask {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
-                    conn.stateUpdateHandler = { state in
-                        switch state {
-                        case .ready:
-                            let shouldResume = resumed.withLock { flag -> Bool in
-                                guard !flag else { return false }
-                                flag = true
-                                return true
-                            }
-                            if shouldResume { cont.resume() }
-                        case .failed(let err):
-                            let shouldResume = resumed.withLock { flag -> Bool in
-                                guard !flag else { return false }
-                                flag = true
-                                return true
-                            }
-                            if shouldResume {
-                                cont.resume(throwing: LutronLEAPError.connectionFailed(err.localizedDescription))
-                            }
-                        case .cancelled:
-                            let shouldResume = resumed.withLock { flag -> Bool in
-                                guard !flag else { return false }
-                                flag = true
-                                return true
-                            }
-                            if shouldResume {
-                                cont.resume(throwing: LutronLEAPError.disconnected)
-                            }
-                        default:
-                            break
-                        }
-                    }
-                    conn.start(queue: queue)
-                }
-            }
-            group.addTask {
-                try await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
-                let shouldCancel = resumed.withLock { flag -> Bool in
+            let finishOnce: @Sendable (Result<Void, any Error>) -> Void = { result in
+                let shouldResume = resumed.withLock { flag -> Bool in
                     guard !flag else { return false }
                     flag = true
                     return true
                 }
-                if shouldCancel {
-                    conn.cancel()
-                }
-                throw LutronLEAPError.timeout("Could not connect to Lutron hub \(host):\(port)")
+                guard shouldResume else { return }
+                cont.resume(with: result)
             }
-            _ = try await group.next()
-            group.cancelAll()
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    finishOnce(.success(()))
+                case .failed(let err):
+                    finishOnce(.failure(LutronLEAPError.connectionFailed(err.localizedDescription)))
+                case .cancelled:
+                    finishOnce(.failure(LutronLEAPError.disconnected))
+                default:
+                    break
+                }
+            }
+            conn.start(queue: queue)
+
+            queue.asyncAfter(deadline: .now() + timeoutSeconds) {
+                let timedOut = resumed.withLock { flag -> Bool in
+                    guard !flag else { return false }
+                    flag = true
+                    return true
+                }
+                if timedOut {
+                    conn.stateUpdateHandler = nil
+                    conn.cancel()
+                    cont.resume(throwing: LutronLEAPError.timeout("Could not connect to Lutron hub \(host):\(port)"))
+                }
+            }
         }
 
         // Clear handshake state handler; receive loop handles disconnects cleanly

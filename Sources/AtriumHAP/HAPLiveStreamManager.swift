@@ -322,10 +322,18 @@ public actor HAPLiveStreamManager {
             var lastVideoRTPTimestamp: UInt32 = tsOffset
             var lastRTCPTime = Date.distantPast
             var sentFirstKeyframe = false
+            var cachedTrackConfig = initialTrackConfig
 
-            let unitStream = await buffer.subscribe(start: .latestKeyframe)
+            let (unitStream, prebufferCount) = await buffer.subscribeWithInitialCount(start: .latestKeyframe)
+            var remainingPrebuffer = prebufferCount
+            let pacePerCatchupVideoFrameUs: Int = prebufferCount > 90 ? 1_200 : 2_000
+
             for await unit in unitStream {
                 if Task.isCancelled { break }
+                let isCatchupUnit = remainingPrebuffer > 0
+                if remainingPrebuffer > 0 {
+                    remainingPrebuffer -= 1
+                }
 
                 // Tear down orphaned session if controller stops sending RTCP keepalives for > 45s.
                 let idleSeconds = Date().timeIntervalSince(lastActivity.withLock { $0 })
@@ -336,23 +344,37 @@ public actor HAPLiveStreamManager {
 
                 switch unit.kind {
                 case .video(let isKeyframe):
+                    let isInitialKeyframe = !sentFirstKeyframe && isKeyframe
                     if !sentFirstKeyframe {
                         guard isKeyframe else { continue }
                         sentFirstKeyframe = true
                     }
-                    let cfg = await buffer.currentTrackConfig()
+                    if isKeyframe {
+                        cachedTrackConfig = await buffer.currentTrackConfig() ?? cachedTrackConfig
+                    }
                     let rtpPackets = videoPacketizer.packetize(
                         unit: unit,
-                        sps: cfg?.sps,
-                        pps: cfg?.pps,
+                        sps: cachedTrackConfig?.sps,
+                        pps: cachedTrackConfig?.pps,
                         timestampOffset: tsOffset
                     )
                     lastVideoRTPTimestamp = UInt32(truncatingIfNeeded: unit.pts) &+ tsOffset
 
-                    for rtp in rtpPackets {
+                    for (pktIdx, rtp) in rtpPackets.enumerated() {
                         if let srtp = try? videoSRTP.protectRTP(rtp) {
                             videoConn.send(content: srtp, completion: .idempotent)
                         }
+                        // Gently pace large initial IDR keyframe bursts so Wi-Fi/Home Hub UDP sockets
+                        // don't drop packets from frame 1 and force a 5-second wait for the next IDR.
+                        if isInitialKeyframe, pktIdx > 0, pktIdx % 8 == 0 {
+                            try? await Task.sleep(for: .microseconds(500))
+                        }
+                    }
+
+                    if isInitialKeyframe {
+                        try? await Task.sleep(for: .milliseconds(4))
+                    } else if isCatchupUnit {
+                        try? await Task.sleep(for: .microseconds(pacePerCatchupVideoFrameUs))
                     }
 
                     // Periodic RTCP Sender Reports keep Apple Home's player healthy.
@@ -384,7 +406,9 @@ public actor HAPLiveStreamManager {
                     }
 
                 case .audio:
-                    guard sentFirstKeyframe, let transcoder = audioTranscoder else { continue }
+                    // Skip stale catch-up audio so Apple Home's AVPlayer syncs cleanly at the live edge
+                    // instead of receiving 4-5 seconds of audio packets in a single burst.
+                    guard sentFirstKeyframe, !isCatchupUnit, let transcoder = audioTranscoder else { continue }
                     let muted = await self?.isMicrophoneMuted ?? false
                     guard !muted else { continue }
                     if let audioPackets = try? transcoder.transcodeToRTPPackets(aacLCFrame: unit.payload) {

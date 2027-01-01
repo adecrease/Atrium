@@ -179,10 +179,19 @@ public actor GOPRingBuffer {
 
     /// Subscribes to buffered + live access units with automatic cleanup on cancellation.
     public func subscribe(start: GOPSubscriptionStart = .latestKeyframe) -> AsyncStream<EncodedAccessUnit> {
+        subscribeWithInitialCount(start: start).stream
+    }
+
+    /// Atomically snapshots the initial prebuffer and attaches a live subscriber, returning both
+    /// the stream and the exact number of initial prebuffered units (so Live View can pace catch-up
+    /// without bursting hundreds of UDP packets instantaneously over Wi-Fi/cellular).
+    public func subscribeWithInitialCount(
+        start: GOPSubscriptionStart = .latestKeyframe
+    ) -> (stream: AsyncStream<EncodedAccessUnit>, prebufferCount: Int) {
         let id = UUID()
         let prebuffer = snapshot(start: start)
 
-        return AsyncStream(bufferingPolicy: .bufferingNewest(512)) { continuation in
+        let stream = AsyncStream<EncodedAccessUnit>(bufferingPolicy: .bufferingNewest(512)) { continuation in
             for unit in prebuffer {
                 continuation.yield(unit)
             }
@@ -191,6 +200,7 @@ public actor GOPRingBuffer {
                 Task { await self?.removeSubscriber(id) }
             }
         }
+        return (stream, prebuffer.count)
     }
 
     /// Finishes all active subscriber streams (called on RTSP disconnect/shutdown).

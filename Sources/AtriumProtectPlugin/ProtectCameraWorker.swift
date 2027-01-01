@@ -132,6 +132,7 @@ public actor ProtectCameraWorker {
     private var lastError: String?
     private var isMotionActive = false
     private var lastMotionAt: Date?
+    private var isCameraConnectedInProtect: Bool
     private var statusLightEnabled: Bool
     private var activeSmartDetections: Set<String> = []
     private var smartDetectResetTasks: [String: Task<Void, Never>] = [:]
@@ -152,6 +153,7 @@ public actor ProtectCameraWorker {
         self.protectClient = protectClient
         self.rtspTLSPolicy = rtspTLSPolicy
         self.context = context
+        self.isCameraConnectedInProtect = camera.isConnected
         self.statusLightEnabled = camera.statusLightEnabled ?? true
         self.state = preference.isEnabled ? .stopped : .disabled
     }
@@ -190,13 +192,19 @@ public actor ProtectCameraWorker {
         lastError = nil
 
         if preference.streamMode == .alwaysOn {
-            // 1. Connect RTSPS ingest (best-effort short warmup so SPS reports exact native resolution)
-            do {
-                try await connectRTSP(rawURL: rawURL)
-                try? await Task.sleep(for: .milliseconds(700))
-            } catch {
-                await context.log(.warning, "Initial RTSPS connect failed for \(camera.name): \(error.localizedDescription)")
-                lastError = error.localizedDescription
+            if isCameraConnectedInProtect {
+                // 1. Connect RTSPS ingest (best-effort short warmup so SPS reports exact native resolution)
+                do {
+                    try await connectRTSP(rawURL: rawURL)
+                    try? await Task.sleep(for: .milliseconds(700))
+                } catch {
+                    await context.log(.warning, "Initial RTSPS connect failed for \(camera.name): \(error.localizedDescription)")
+                    lastError = error.localizedDescription
+                    state = .reconnecting
+                }
+            } else {
+                await context.log(.info, "Camera '\(preference.displayName)' is currently offline in UniFi Protect; deferring RTSPS ingest until online.")
+                lastError = "Offline in UniFi Protect"
                 state = .reconnecting
             }
         }
@@ -369,6 +377,22 @@ public actor ProtectCameraWorker {
             statusLightEnabled = enabled
             await cameraHandle?.setStatusLight(enabled)
 
+        case .cameraConnectivityChanged(_, let connected, _):
+            let wasConnected = isCameraConnectedInProtect
+            isCameraConnectedInProtect = connected
+            if connected && !wasConnected {
+                await context.log(.info, "Camera '\(preference.displayName)' is back online in UniFi Protect; reconnecting RTSPS...")
+                await reconnectRTSP()
+            } else if !connected && wasConnected {
+                await context.log(.warning, "Camera '\(preference.displayName)' went offline in UniFi Protect; pausing RTSPS reconnects until online.")
+                rtspClient?.stop()
+                rtspClient = nil
+                if preference.isEnabled && preference.streamMode == .alwaysOn {
+                    state = .reconnecting
+                    lastError = "Offline in UniFi Protect"
+                }
+            }
+
         default:
             break
         }
@@ -484,7 +508,7 @@ public actor ProtectCameraWorker {
         if hasSpeaker { tags.append("2-Way Audio") }
         if preference.streamMode == .onDemand { tags.append("On-Demand") }
         if preference.exposeSmartDetectSensors { tags.append("Smart AI") }
-        if !camera.isConnected { tags.append("Offline in Protect") }
+        if !isCameraConnectedInProtect { tags.append("Offline in Protect") }
 
         return PluginDeviceSummary(
             id: camera.id,
@@ -598,10 +622,24 @@ public actor ProtectCameraWorker {
             var lastVideoFrames: UInt64 = 0
             var stalledChecks = 0
             var backoffSeconds: Double = 2.0
+            var offlineTicks = 0
 
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(8))
                 guard !Task.isCancelled, let self else { break }
+
+                let connectedInProtect = await self.isCameraConnectedInProtect
+                if !connectedInProtect {
+                    // Camera is offline in UniFi Protect: avoid hammering RTSP DESCRIBE every few seconds.
+                    // Silently probe every ~2 minutes in case a reconnect WebSocket event was missed.
+                    offlineTicks += 1
+                    if offlineTicks >= 15 {
+                        offlineTicks = 0
+                        await self.attemptQuietOfflineProbe(rawURL: rawURL)
+                    }
+                    continue
+                }
+                offlineTicks = 0
 
                 let stats = await self.ringBuffer.stats()
                 if stats.totalVideoFrames > lastVideoFrames {
@@ -612,9 +650,9 @@ public actor ProtectCameraWorker {
                 } else {
                     stalledChecks += 1
                     if stalledChecks >= 2 {
-                        await self.attemptWatchdogReconnect(rawURL: rawURL)
+                        await self.attemptWatchdogReconnect(rawURL: rawURL, logWarning: backoffSeconds <= 4.0)
                         try? await Task.sleep(for: .seconds(backoffSeconds))
-                        backoffSeconds = min(backoffSeconds * 2.0, 30.0)
+                        backoffSeconds = min(backoffSeconds * 2.0, 60.0)
                     }
                 }
             }
@@ -622,15 +660,31 @@ public actor ProtectCameraWorker {
     }
 
     private func markStreamingHealthy() {
+        isCameraConnectedInProtect = true
         if state != .streaming {
             state = .streaming
             lastError = nil
         }
     }
 
-    private func attemptWatchdogReconnect(rawURL: String) async {
+    private func attemptQuietOfflineProbe(rawURL: String) async {
+        do {
+            try await connectRTSP(rawURL: rawURL)
+            isCameraConnectedInProtect = true
+            state = .streaming
+            lastError = nil
+            await context.log(.info, "Camera '\(preference.displayName)' RTSPS stream recovered.")
+        } catch {
+            lastError = "Offline in UniFi Protect"
+            state = .reconnecting
+        }
+    }
+
+    private func attemptWatchdogReconnect(rawURL: String, logWarning: Bool) async {
         state = .reconnecting
-        await context.log(.warning, "RTSPS stream stalled on '\(camera.name)'; reconnecting...")
+        if logWarning {
+            await context.log(.warning, "RTSPS stream stalled on '\(camera.name)'; reconnecting...")
+        }
         do {
             try await connectRTSP(rawURL: rawURL)
             state = .streaming

@@ -338,40 +338,44 @@ public struct NWDysonStreamFactory: DysonStreamFactory {
         tcp.keepaliveIdle = 25
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: NWParameters(tls: nil, tcp: tcp))
 
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
             let done = OSAllocatedUnfairLock(initialState: false)
-            group.addTask {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
-                    conn.stateUpdateHandler = { state in
-                        switch state {
-                        case .ready:
-                            if done.withLock({ f in guard !f else { return false }; f = true; return true }) {
-                                cont.resume()
-                            }
-                        case .failed(let err):
-                            if done.withLock({ f in guard !f else { return false }; f = true; return true }) {
-                                cont.resume(throwing: DysonMQTTError.connectionFailed(err.localizedDescription))
-                            }
-                        case .cancelled:
-                            if done.withLock({ f in guard !f else { return false }; f = true; return true }) {
-                                cont.resume(throwing: DysonMQTTError.disconnected)
-                            }
-                        default:
-                            break
-                        }
-                    }
-                    conn.start(queue: queue)
+            let finishOnce: @Sendable (Result<Void, any Error>) -> Void = { result in
+                let shouldResume = done.withLock { flag -> Bool in
+                    guard !flag else { return false }
+                    flag = true
+                    return true
+                }
+                guard shouldResume else { return }
+                cont.resume(with: result)
+            }
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    finishOnce(.success(()))
+                case .failed(let err):
+                    finishOnce(.failure(DysonMQTTError.connectionFailed(err.localizedDescription)))
+                case .cancelled:
+                    finishOnce(.failure(DysonMQTTError.disconnected))
+                default:
+                    break
                 }
             }
-            group.addTask {
-                try await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
-                if done.withLock({ f in guard !f else { return false }; f = true; return true }) {
+            conn.start(queue: queue)
+
+            queue.asyncAfter(deadline: .now() + timeoutSeconds) {
+                let timedOut = done.withLock { flag -> Bool in
+                    guard !flag else { return false }
+                    flag = true
+                    return true
+                }
+                if timedOut {
+                    conn.stateUpdateHandler = nil
                     conn.cancel()
+                    cont.resume(throwing: DysonMQTTError.timeout("Could not connect to Dyson fan at \(host):\(port)"))
                 }
-                throw DysonMQTTError.timeout("Could not connect to Dyson fan at \(host):\(port)")
             }
-            _ = try await group.next()
-            group.cancelAll()
         }
 
         conn.stateUpdateHandler = nil

@@ -456,7 +456,9 @@ public final class RTSPSClient: @unchecked Sendable {
         do {
             events = try stateLock.withLock { try $0.framer.append(data) }
         } catch {
+            Self.logger.warning("RTSP framer error: \(error.localizedDescription, privacy: .public)")
             handleDisconnect(error)
+            stop()
             return
         }
 
