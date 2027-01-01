@@ -771,7 +771,7 @@ public extension AtriumWebAssets {
       const devicesList = el('div', { className: 'stack' });
       for (const dev of plugin.devices) {
         const metricsChips = el('div', { className: 'metrics-chips' });
-        for (const [k, v] of Object.entries(dev.metrics || {})) {
+        for (const [k, v] of Object.entries(dev.metrics || {}).sort(([a], [b]) => a.localeCompare(b))) {
           metricsChips.appendChild(el('span', { className: 'metric-chip' }, `${k}: ${v}`));
         }
 

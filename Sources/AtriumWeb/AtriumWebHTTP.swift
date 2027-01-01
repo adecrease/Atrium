@@ -216,6 +216,7 @@ public struct WebHTTPResponse: Sendable {
     public static func jsonEncodable<T: Encodable>(_ value: T, statusCode: Int = 200, reason: String = "OK") -> WebHTTPResponse {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(value) else {
             return .error(statusCode: 500, reason: "Internal Server Error", message: "Failed to encode response JSON.")
         }

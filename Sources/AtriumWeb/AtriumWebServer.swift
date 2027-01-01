@@ -276,6 +276,7 @@ public final class AtriumWebServer: @unchecked Sendable {
         var lastLogID: UUID? = (await engine.logHub.recentEntries(limit: 1)).last?.id
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
 
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(500))
@@ -325,6 +326,7 @@ public final class AtriumWebServer: @unchecked Sendable {
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(dto),
               let json = String(data: data, encoding: .utf8)
         else {
