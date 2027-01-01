@@ -1009,9 +1009,14 @@ public actor HAPBridgeManager {
             return
         }
         guard let managed = servers[bridgeID] else { return }
-        _ = try await managed.pairingStore.resetPairings()
-        await managed.server.refreshBonjourAdvertisement()
-        await logHub.log(source: "hap", level: .info, message: "Reset HomeKit pairings for '\(managed.server.configuration.displayName)'")
+        managed.server.disconnectAllClients()
+        let freshState = try await managed.pairingStore.resetPairings()
+        await managed.server.refreshBonjourAdvertisement(forceReannounce: true)
+        await logHub.log(
+            source: "hap",
+            level: .info,
+            message: "Reset HomeKit pairings for '\(managed.server.configuration.displayName)' (new deviceID=\(freshState.deviceID), c#=1)"
+        )
     }
 
     /// Returns a running `HAPServer` by bridge ID (useful for loopback integration tests & diagnostics).

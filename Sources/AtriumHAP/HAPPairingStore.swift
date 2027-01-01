@@ -116,11 +116,18 @@ public actor FileHAPPairingStore: HAPPairingStore {
     }
 
     public func resetPairings() throws -> HAPAccessoryState {
-        var state = try loadState()
-        state.pairings = []
-        state.configurationNumber = HAPAccessoryState.nextConfigurationNumber(after: state.configurationNumber)
-        try saveState(state)
-        return state
+        let existing = try loadState()
+        // Rotate deviceID, setupID, and Ed25519 identity while resetting c# to 1 so Apple Home / iOS
+        // never blocks re-pairing due to a cached tombstone or stale sf=0 mDNS record for the old ID.
+        let fresh = HAPAccessoryState(
+            deviceID: HAPCrypto.generateDeviceID(),
+            setupCode: existing.setupCode,
+            setupID: HAPCrypto.generateSetupID(),
+            configurationNumber: 1,
+            pairings: []
+        )
+        try saveState(fresh)
+        return fresh
     }
 
     public func incrementConfigurationNumber() throws -> HAPAccessoryState {
@@ -148,9 +155,15 @@ public actor InMemoryHAPPairingStore: HAPPairingStore {
     }
 
     public func resetPairings() async throws -> HAPAccessoryState {
-        state.pairings = []
-        state.configurationNumber = HAPAccessoryState.nextConfigurationNumber(after: state.configurationNumber)
-        return state
+        let fresh = HAPAccessoryState(
+            deviceID: HAPCrypto.generateDeviceID(),
+            setupCode: state.setupCode,
+            setupID: HAPCrypto.generateSetupID(),
+            configurationNumber: 1,
+            pairings: []
+        )
+        state = fresh
+        return fresh
     }
 
     public func incrementConfigurationNumber() async throws -> HAPAccessoryState {

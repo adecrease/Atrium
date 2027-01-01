@@ -213,14 +213,33 @@ public final class HAPServer: @unchecked Sendable {
         lock.withLock { $0.isBonjourPublished }
     }
 
+    /// Closes all active controller TCP connections while keeping the HAP listener running.
+    public func disconnectAllClients() {
+        let conns = lock.withLock { state -> [HAPClientConnection] in
+            let c = Array(state.connections.values)
+            state.connections.removeAll()
+            return c
+        }
+        for conn in conns {
+            conn.close()
+        }
+    }
+
     /// Refreshes the Bonjour TXT record (e.g. after pairing/unpairing or config number bump).
-    public func refreshBonjourAdvertisement() async {
+    /// When `forceReannounce` is true or the accessory just became unpaired (`sf=1`), briefly
+    /// withdraws and re-publishes the Bonjour service so iOS Home controllers drop cached `sf=0` records.
+    public func refreshBonjourAdvertisement(forceReannounce: Bool = false) async {
         guard configuration.advertiseBonjour,
               lock.withLock({ $0.isBonjourPublished }),
               let state = try? await pairingStore.loadState()
         else { return }
 
         let service = makeBonjourService(state: state)
+        if forceReannounce || !state.isPaired {
+            lock.withLock { $0.listener?.service = nil }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard lock.withLock({ !$0.isStopped && $0.isBonjourPublished }) else { return }
+        }
         lock.withLock { $0.listener?.service = service }
     }
 
