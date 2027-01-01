@@ -613,6 +613,10 @@ public struct CameraAccessoryDescriptor: Sendable {
     /// Callback invoked when Apple Home toggles **Camera Settings → Camera Status Light** (`21D`).
     /// Returns the confirmed state (or `nil` to keep the requested value).
     public let onStatusLightChanged: (@Sendable (Bool) async -> Bool?)?
+    /// Whether the underlying camera is currently online/reachable when registered.
+    /// When `false`, Atrium registers the standalone camera pairing record in a paused state
+    /// (without opening HAP TCP/Bonjour) so Apple Home cleanly reports it Offline until reachable.
+    public let isInitiallyReachable: Bool
 
     public init(
         id: String,
@@ -636,7 +640,8 @@ public struct CameraAccessoryDescriptor: Sendable {
         smartDetectSensorTypes: [String] = [],
         onLiveStreamActiveChanged: (@Sendable (Int) async -> Void)? = nil,
         initialStatusLightOn: Bool? = nil,
-        onStatusLightChanged: (@Sendable (Bool) async -> Bool?)? = nil
+        onStatusLightChanged: (@Sendable (Bool) async -> Bool?)? = nil,
+        isInitiallyReachable: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -660,6 +665,7 @@ public struct CameraAccessoryDescriptor: Sendable {
         self.onLiveStreamActiveChanged = onLiveStreamActiveChanged
         self.initialStatusLightOn = initialStatusLightOn
         self.onStatusLightChanged = onStatusLightChanged
+        self.isInitiallyReachable = isInitiallyReachable
     }
 }
 
@@ -670,9 +676,14 @@ public protocol CameraAccessoryHandle: Sendable {
     func triggerDoorbellRing() async
     func setSmartDetection(_ type: String, isActive: Bool) async
     func setStatusLight(_ isOn: Bool) async
+    /// Pauses or resumes the standalone camera's HAP-IP server so Apple Home natively shows
+    /// steady Offline / No Response while the underlying camera is disconnected (instead of
+    /// flickering between No Response and stale cached snapshots).
+    func setReachable(_ isReachable: Bool) async
 }
 
 public extension CameraAccessoryHandle {
     func setSmartDetection(_ type: String, isActive: Bool) async {}
     func setStatusLight(_ isOn: Bool) async {}
+    func setReachable(_ isReachable: Bool) async {}
 }

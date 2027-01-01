@@ -496,4 +496,57 @@ struct AtriumEngineTests {
         #expect(outcome.changedEvents.count == 1)
         #expect(outcome.changedEvents.first?.id == HAPCharacteristicID(aid: 3, iid: 15))
     }
+
+    @Test("Standalone camera starts paused when offline and resumes/pauses HAP server cleanly via setReachable")
+    func standaloneCameraOfflinePauseAndResume() async throws {
+        let logHub = LogHub()
+        let manager = HAPBridgeManager(
+            logHub: logHub,
+            advertiseBonjour: false,
+            useInMemoryPairingStores: true
+        )
+        defer { Task { await manager.stopAll() } }
+
+        let ringBuffer = GOPRingBuffer(maxDurationSeconds: 4.0)
+        let desc = CameraAccessoryDescriptor(
+            id: "cam-offline",
+            name: "Front Door",
+            manufacturer: "Ubiquiti / Atrium",
+            model: "UVC G4 Doorbell",
+            serialNumber: "CAM-OFFLINE-1",
+            isDoorbell: true,
+            hasSpeaker: true,
+            enableHKSV: true,
+            ringBuffer: ringBuffer,
+            fetchSnapshot: { Data([0xFF, 0xD8, 0xFF, 0xD9]) },
+            isInitiallyReachable: false
+        )
+
+        let handle = try await manager.registerCameraAccessory(pluginID: "dev.atrium.unifi-protect", descriptor: desc)
+        let bridgeID = "camera-dev.atrium.unifi-protect-cam-offline"
+
+        // Initially offline -> HAP server is NOT listening, bridge snapshot reports isRunning = false
+        let initialServer = await manager.server(forBridgeID: bridgeID)
+        #expect(initialServer?.listeningPort == nil)
+        let initialSnap = await manager.bridgeSnapshots().first(where: { $0.id == bridgeID })
+        #expect(initialSnap?.isRunning == false)
+
+        // Camera comes back online -> HAP server binds and begins listening
+        await handle.setReachable(true)
+        let resumedPort = initialServer?.listeningPort
+        #expect(resumedPort != nil)
+        #expect((resumedPort ?? 0) > 0)
+        let resumedSnap = await manager.bridgeSnapshots().first(where: { $0.id == bridgeID })
+        #expect(resumedSnap?.isRunning == true)
+
+        // Camera goes offline again -> HAP server stops listening cleanly
+        await handle.setReachable(false)
+        #expect(initialServer?.listeningPort == nil)
+        let pausedSnap = await manager.bridgeSnapshots().first(where: { $0.id == bridgeID })
+        #expect(pausedSnap?.isRunning == false)
+
+        // Camera recovers a second time -> resumes cleanly
+        await handle.setReachable(true)
+        #expect(initialServer?.listeningPort != nil)
+    }
 }

@@ -90,6 +90,7 @@ public enum ProtectCameraWorkerState: String, Sendable, Equatable {
     case starting
     case streaming
     case standby
+    case offline
     case reconnecting
     case needsStreams
     case error
@@ -101,6 +102,7 @@ public enum ProtectCameraWorkerState: String, Sendable, Equatable {
         case .starting: return "Starting"
         case .streaming: return "Streaming"
         case .standby: return "Standby"
+        case .offline: return "Offline"
         case .reconnecting: return "Reconnecting"
         case .needsStreams: return "Enable RTSPS"
         case .error: return "Error"
@@ -191,20 +193,18 @@ public actor ProtectCameraWorker {
         state = .starting
         lastError = nil
 
-        if preference.streamMode == .alwaysOn {
-            if isCameraConnectedInProtect {
-                // 1. Connect RTSPS ingest (best-effort short warmup so SPS reports exact native resolution)
-                do {
-                    try await connectRTSP(rawURL: rawURL)
-                    try? await Task.sleep(for: .milliseconds(700))
-                } catch {
-                    await context.log(.warning, "Initial RTSPS connect failed for \(camera.name): \(error.localizedDescription)")
-                    lastError = error.localizedDescription
-                    state = .reconnecting
-                }
-            } else {
-                await context.log(.info, "Camera '\(preference.displayName)' is currently offline in UniFi Protect; deferring RTSPS ingest until online.")
-                lastError = "Offline in UniFi Protect"
+        if !isCameraConnectedInProtect {
+            await context.log(.info, "Camera '\(preference.displayName)' is currently offline in UniFi Protect; deferring RTSPS ingest and pausing HomeKit HAP until online.")
+            lastError = "Offline in UniFi Protect"
+            state = .offline
+        } else if preference.streamMode == .alwaysOn {
+            // 1. Connect RTSPS ingest (best-effort short warmup so SPS reports exact native resolution)
+            do {
+                try await connectRTSP(rawURL: rawURL)
+                try? await Task.sleep(for: .milliseconds(700))
+            } catch {
+                await context.log(.warning, "Initial RTSPS connect failed for \(camera.name): \(error.localizedDescription)")
+                lastError = error.localizedDescription
                 state = .reconnecting
             }
         }
@@ -212,7 +212,9 @@ public actor ProtectCameraWorker {
         // 2. Register standalone HomeKit Camera accessory via AtriumSDK
         do {
             try await registerCameraIfNeeded()
-            if preference.streamMode == .onDemand {
+            if !isCameraConnectedInProtect {
+                state = .offline
+            } else if preference.streamMode == .onDemand {
                 state = .standby
             } else if state == .starting {
                 state = .streaming
@@ -381,15 +383,24 @@ public actor ProtectCameraWorker {
             let wasConnected = isCameraConnectedInProtect
             isCameraConnectedInProtect = connected
             if connected && !wasConnected {
-                await context.log(.info, "Camera '\(preference.displayName)' is back online in UniFi Protect; reconnecting RTSPS...")
-                await reconnectRTSP()
+                await context.log(.info, "Camera '\(preference.displayName)' is back online in UniFi Protect; resuming HomeKit and RTSPS...")
+                if preference.isEnabled {
+                    if preference.streamMode == .alwaysOn {
+                        await reconnectRTSP()
+                    } else {
+                        state = .standby
+                        lastError = nil
+                    }
+                    await cameraHandle?.setReachable(true)
+                }
             } else if !connected && wasConnected {
-                await context.log(.warning, "Camera '\(preference.displayName)' went offline in UniFi Protect; pausing RTSPS reconnects until online.")
+                await context.log(.warning, "Camera '\(preference.displayName)' went offline in UniFi Protect; pausing RTSPS and HomeKit HAP until online.")
                 rtspClient?.stop()
                 rtspClient = nil
-                if preference.isEnabled && preference.streamMode == .alwaysOn {
-                    state = .reconnecting
+                if preference.isEnabled {
+                    state = .offline
                     lastError = "Offline in UniFi Protect"
+                    await cameraHandle?.setReachable(false)
                 }
             }
 
@@ -606,7 +617,8 @@ public actor ProtectCameraWorker {
                     await self.context.log(.warning, "Failed to set status light on '\(self.preference.displayName)': \(error.localizedDescription)")
                     return await self.currentStatusLightState()
                 }
-            }
+            },
+            isInitiallyReachable: isCameraConnectedInProtect
         )
 
         self.cameraHandle = try await context.registerCameraAccessory(descriptor)
@@ -673,10 +685,11 @@ public actor ProtectCameraWorker {
             isCameraConnectedInProtect = true
             state = .streaming
             lastError = nil
-            await context.log(.info, "Camera '\(preference.displayName)' RTSPS stream recovered.")
+            await cameraHandle?.setReachable(true)
+            await context.log(.info, "Camera '\(preference.displayName)' RTSPS stream recovered; resumed HomeKit HAP.")
         } catch {
             lastError = "Offline in UniFi Protect"
-            state = .reconnecting
+            state = .offline
         }
     }
 

@@ -90,8 +90,12 @@ public final class HAPServer: @unchecked Sendable {
     }
 
     /// Starts listening for HomeKit controller connections and advertises `_hap._tcp.` via Bonjour.
+    /// Pass `portOverride: 0` to force an ephemeral port when retrying after a cached port conflict.
     @discardableResult
-    public func start() async throws -> UInt16 {
+    public func start(portOverride: UInt16? = nil) async throws -> UInt16 {
+        if let existingPort = lock.withLock({ $0.boundPort }) {
+            return existingPort
+        }
         let initialState = try await pairingStore.loadState()
 
         let tcpOptions = NWProtocolTCP.Options()
@@ -99,8 +103,15 @@ public final class HAPServer: @unchecked Sendable {
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.allowLocalEndpointReuse = true
 
+        let requestedPort: UInt16?
+        if let portOverride {
+            requestedPort = (portOverride == 0) ? nil : portOverride
+        } else {
+            requestedPort = configuration.port
+        }
+
         let listener: NWListener
-        if let port = configuration.port, let nwPort = NWEndpoint.Port(rawValue: port) {
+        if let port = requestedPort, let nwPort = NWEndpoint.Port(rawValue: port) {
             listener = try NWListener(using: params, on: nwPort)
         } else {
             listener = try NWListener(using: params)
@@ -374,18 +385,39 @@ private final class HAPClientConnection: @unchecked Sendable {
             return try httpParser.append(plaintext)
         }
 
-        func encryptIfNeeded(_ plaintext: Data) throws -> Data {
+        func encryptAndSend(
+            _ plaintext: Data,
+            upgradeTo newSession: HAPVerifiedSession? = nil,
+            send: (Data) -> Void
+        ) throws {
+            guard !isClosed else { return }
+            let wire: Data
             if var activeCipher = cipher {
-                let encrypted = try activeCipher.encrypt(plaintext)
+                wire = try activeCipher.encrypt(plaintext)
                 cipher = activeCipher
-                return encrypted
+            } else {
+                wire = plaintext
             }
-            return plaintext
+            // Enqueue onto NWConnection synchronously inside the actor before releasing isolation
+            // so ChaCha20-Poly1305 frames are strictly ordered by encryptCounter on the TCP stream.
+            send(wire)
+            if let newSession {
+                session = newSession
+                cipher = HAPSessionCipher(accessorySession: newSession)
+            }
         }
 
-        func upgradeSession(_ newSession: HAPVerifiedSession) {
-            session = newSession
-            cipher = HAPSessionCipher(accessorySession: newSession)
+        func encryptEventIfSubscribedAndSend(
+            characteristicID: HAPCharacteristicID,
+            plaintext: Data,
+            send: (Data) -> Void
+        ) {
+            guard !isClosed, session != nil, subscriptions.contains(characteristicID) else { return }
+            guard var activeCipher = cipher,
+                  let wire = try? activeCipher.encrypt(plaintext)
+            else { return }
+            cipher = activeCipher
+            send(wire)
         }
 
         func updateSubscriptions(add: [HAPCharacteristicID], remove: [HAPCharacteristicID]) {
@@ -410,6 +442,15 @@ private final class HAPClientConnection: @unchecked Sendable {
             guard pending.pid == pid else { return -70410 }
             guard ContinuousClock.now <= pending.expiresAt else { return -70408 }
             return 0
+        }
+
+        func encryptForRemoval(_ plaintext: Data) throws -> Data {
+            if var activeCipher = cipher {
+                let encrypted = try activeCipher.encrypt(plaintext)
+                cipher = activeCipher
+                return encrypted
+            }
+            return plaintext
         }
 
         func markClosed() -> Bool {
@@ -477,9 +518,12 @@ private final class HAPClientConnection: @unchecked Sendable {
     }
 
     func sendEventIfSubscribed(characteristicID: HAPCharacteristicID, serializedEvent: Data) async {
-        guard await stateActor.isSubscribed(to: characteristicID) else { return }
-        guard let wire = try? await stateActor.encryptIfNeeded(serializedEvent) else { return }
-        sendRaw(wire)
+        await stateActor.encryptEventIfSubscribedAndSend(
+            characteristicID: characteristicID,
+            plaintext: serializedEvent
+        ) { wire in
+            self.sendRaw(wire)
+        }
     }
 
     private func scheduleReceive() {
@@ -522,23 +566,22 @@ private final class HAPClientConnection: @unchecked Sendable {
             let serialized = response.serialize()
 
             // Important HAP spec timing: Pair-Verify M4 is sent in PLAINTEXT before enabling
-            // the encrypted session cipher for subsequent frames!
+            // the encrypted session cipher for subsequent frames — and encryption + NWConnection.send
+            // happen atomically inside `stateActor` so nonces never reorder across concurrent EVENT/1.0 pushes.
             do {
-                let wire = try await stateActor.encryptIfNeeded(serialized)
                 if let removedController {
+                    let wire = try await stateActor.encryptForRemoval(serialized)
                     // Wait for the HTTP 200 /pairings response to flush before closing the socket.
                     await sendRawAndWait(wire)
                     onControllerRemoved(removedController)
                     return
                 }
-                sendRaw(wire)
+                try await stateActor.encryptAndSend(serialized, upgradeTo: newSession) { wire in
+                    self.sendRaw(wire)
+                }
             } catch {
                 close()
                 return
-            }
-
-            if let newSession {
-                await stateActor.upgradeSession(newSession)
             }
         }
     }
@@ -576,6 +619,10 @@ private final class HAPClientConnection: @unchecked Sendable {
             case ("GET", "/characteristics"):
                 let subs = await stateActor.subscriptions
                 let resp = await database.handleGetCharacteristics(queryItems: request.queryItems, subscribedIDs: subs)
+                if resp.statusCode == 207 {
+                    let preview = String(data: resp.body.prefix(300), encoding: .utf8) ?? ""
+                    onPutError("GET /characteristics?id=\(request.queryItems["id"] ?? "") -> 207 \(preview)")
+                }
                 result = (resp, nil, nil)
 
             case ("PUT", "/prepare"):

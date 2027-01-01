@@ -118,11 +118,18 @@ public final class ManagedCameraHandle: CameraAccessoryHandle, @unchecked Sendab
     public let accessoryID: String
     private let server: HAPServer
     private let handles: HAPCameraAccessoryHandles
+    private let onReachabilityChanged: @Sendable (Bool) async -> Void
 
-    init(accessoryID: String, server: HAPServer, handles: HAPCameraAccessoryHandles) {
+    init(
+        accessoryID: String,
+        server: HAPServer,
+        handles: HAPCameraAccessoryHandles,
+        onReachabilityChanged: @escaping @Sendable (Bool) async -> Void
+    ) {
         self.accessoryID = accessoryID
         self.server = server
         self.handles = handles
+        self.onReachabilityChanged = onReachabilityChanged
     }
 
     public func setMotionDetected(_ isActive: Bool) async {
@@ -144,6 +151,10 @@ public final class ManagedCameraHandle: CameraAccessoryHandle, @unchecked Sendab
         guard let cid = handles.statusLightID else { return }
         await server.updateCharacteristic(cid, value: .int(isOn ? 1 : 0))
     }
+
+    public func setReachable(_ isReachable: Bool) async {
+        await onReachabilityChanged(isReachable)
+    }
 }
 
 /// Manages all HAP-IP servers across Atrium:
@@ -163,6 +174,7 @@ public actor HAPBridgeManager {
         var preferredPort: UInt16? = nil
         var expectedStartupAccessoryCount: Int = 0
         var isListening: Bool = true
+        var isPausedOffline: Bool = false
         var snapshotProvider: HAPSnapshotProvider?
         var liveStreamManager: HAPLiveStreamManager?
         var hksvController: HKSVRecordingController?
@@ -603,20 +615,38 @@ public actor HAPBridgeManager {
         let category: HAPAccessoryCategory = descriptor.isDoorbell ? .videoDoorbell : .ipCamera
         let persistedPort = await idRegistry.preferredPort(forBridgeID: bridgeID)
         let preferredPort = descriptor.standalonePort ?? persistedPort
-        let server = try await startHAPServerWithStablePort(
-            bridgeID: bridgeID,
-            displayName: descriptor.name,
-            model: descriptor.model,
-            category: category,
-            explicitPort: descriptor.standalonePort,
-            preferredPort: preferredPort,
-            deferBonjour: false,
-            database: built.database,
-            pairingStore: store,
-            resourceHandler: { body, _ in
-                await snapshotProvider.handleResourceRequest(body)
-            }
-        )
+        let resourceHandler: HAPServer.ResourceHandler = { body, _ in
+            await snapshotProvider.handleResourceRequest(body)
+        }
+        let server: HAPServer
+        let isInitiallyListening: Bool
+        if descriptor.isInitiallyReachable {
+            server = try await startHAPServerWithStablePort(
+                bridgeID: bridgeID,
+                displayName: descriptor.name,
+                model: descriptor.model,
+                category: category,
+                explicitPort: descriptor.standalonePort,
+                preferredPort: preferredPort,
+                deferBonjour: false,
+                database: built.database,
+                pairingStore: store,
+                resourceHandler: resourceHandler
+            )
+            isInitiallyListening = true
+        } else {
+            server = makeHAPServer(
+                displayName: descriptor.name,
+                model: descriptor.model,
+                category: category,
+                port: preferredPort,
+                deferBonjour: false,
+                database: built.database,
+                pairingStore: store,
+                resourceHandler: resourceHandler
+            )
+            isInitiallyListening = false
+        }
 
         let talkbackProvider: HAPLiveStreamManager.TalkbackProvider?
         if descriptor.hasSpeaker, let createTalkback = descriptor.createTalkbackEndpoint {
@@ -671,6 +701,10 @@ public actor HAPBridgeManager {
             pluginID: pluginID,
             server: server,
             pairingStore: store,
+            explicitPort: descriptor.standalonePort,
+            preferredPort: preferredPort,
+            isListening: isInitiallyListening,
+            isPausedOffline: !isInitiallyListening,
             snapshotProvider: snapshotProvider,
             liveStreamManager: liveMgr,
             hksvController: hksv
@@ -701,13 +735,81 @@ public actor HAPBridgeManager {
             isStandalone: true
         )
 
-        await logHub.log(
-            source: "hap",
-            level: .info,
-            message: "Started standalone camera '\(descriptor.name)' on port \(server.listeningPort ?? 0) (HKSV=\(descriptor.enableHKSV), speaker=\(descriptor.hasSpeaker))"
-        )
+        if isInitiallyListening {
+            await logHub.log(
+                source: "hap",
+                level: .info,
+                message: "Started standalone camera '\(descriptor.name)' on port \(server.listeningPort ?? 0) (HKSV=\(descriptor.enableHKSV), speaker=\(descriptor.hasSpeaker))"
+            )
+        } else {
+            await logHub.log(
+                source: "hap",
+                level: .info,
+                message: "Registered offline standalone camera '\(descriptor.name)' (HAP paused until camera comes back online)"
+            )
+        }
 
-        return ManagedCameraHandle(accessoryID: descriptor.id, server: server, handles: built)
+        return ManagedCameraHandle(
+            accessoryID: descriptor.id,
+            server: server,
+            handles: built,
+            onReachabilityChanged: { [weak self] reachable in
+                await self?.setCameraReachable(bridgeID: bridgeID, isReachable: reachable)
+            }
+        )
+    }
+
+    /// Pauses or resumes a standalone camera's HAP-IP server when the underlying device goes offline/online.
+    /// Pausing disconnects HomeKit controllers and unpublishes Bonjour so Apple Home cleanly reports
+    /// steady Offline / No Response (enabling native Camera Offline notifications) instead of flickering
+    /// between No Response and stale cached snapshots.
+    public func setCameraReachable(bridgeID: String, isReachable: Bool) async {
+        guard var managed = servers[bridgeID], managed.kind == .standaloneCamera else { return }
+        let displayName = managed.server.configuration.displayName
+
+        if !isReachable {
+            guard managed.isListening || !managed.isPausedOffline else { return }
+            await managed.hksvController?.stop()
+            await managed.liveStreamManager?.stopAllStreams()
+            managed.server.stop()
+            managed.isListening = false
+            managed.isPausedOffline = true
+            servers[bridgeID] = managed
+            await logHub.log(
+                source: "hap",
+                level: .info,
+                message: "Paused HomeKit HAP server for offline camera '\(displayName)' (Apple Home will show Offline until camera reconnects)"
+            )
+            return
+        }
+
+        guard !managed.isListening || managed.isPausedOffline else { return }
+        do {
+            let boundPort: UInt16
+            do {
+                boundPort = try await managed.server.start()
+            } catch {
+                if managed.explicitPort != nil { throw error }
+                managed.server.stop()
+                boundPort = try await managed.server.start(portOverride: 0)
+            }
+            await idRegistry.recordPort(boundPort, forBridgeID: bridgeID)
+            managed.preferredPort = boundPort
+            managed.isListening = true
+            managed.isPausedOffline = false
+            servers[bridgeID] = managed
+            await logHub.log(
+                source: "hap",
+                level: .info,
+                message: "Resumed standalone camera '\(displayName)' on port \(boundPort)"
+            )
+        } catch {
+            await logHub.log(
+                source: "hap",
+                level: .error,
+                message: "Failed to resume standalone camera '\(displayName)': \(error.localizedDescription)"
+            )
+        }
     }
 
     // MARK: - Standalone Matter 1.4 Robotic Vacuum Cleaner Registration
@@ -919,7 +1021,10 @@ public actor HAPBridgeManager {
 
     /// Fetches a live JPEG preview thumbnail from a standalone camera accessory's snapshot provider.
     public func fetchCameraSnapshot(bridgeID: String, maxPixelSize: Int = 640) async -> Data? {
-        guard let provider = servers[bridgeID]?.snapshotProvider else { return nil }
+        guard let managed = servers[bridgeID],
+              !managed.isPausedOffline,
+              let provider = managed.snapshotProvider
+        else { return nil }
         return try? await provider.fetchJPEG(maxPixelSize: maxPixelSize)
     }
 
@@ -948,7 +1053,7 @@ public actor HAPBridgeManager {
                     pluginID: managed.pluginID,
                     category: managed.server.configuration.category,
                     accessoryCount: exposedCount,
-                    isRunning: managed.server.listeningPort != nil || !managed.isListening,
+                    isRunning: managed.server.listeningPort != nil || (!managed.isListening && !managed.isPausedOffline),
                     isPaired: pairing?.isPaired ?? state?.isPaired ?? false,
                     setupURI: pairing?.setupURI,
                     setupCode: pairing?.setupCode.rawValue ?? state?.setupCode.rawValue,
