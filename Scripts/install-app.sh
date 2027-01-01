@@ -5,6 +5,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Atrium"
 DIST_APP="$ROOT_DIR/dist/${APP_NAME}.app"
 TARGET_APP="/Applications/${APP_NAME}.app"
+DAEMON_PLIST="/Library/LaunchDaemons/dev.atrium.hub.plist"
+DAEMON_LABEL="dev.atrium.hub"
 NO_LAUNCH=false
 
 for arg in "$@"; do
@@ -25,7 +27,7 @@ if [[ ! -d "$DIST_APP" ]]; then
   exit 1
 fi
 
-echo "==> Stopping any running ${APP_NAME} instance..."
+echo "==> Stopping any running ${APP_NAME}.app UI instance..."
 if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
   osascript -e 'tell application "Atrium" to quit' >/dev/null 2>&1 || true
   for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -48,6 +50,16 @@ rm -rf "$TARGET_APP"
 mv "$TMP_STAGE" "$TARGET_APP"
 
 echo "==> Installed ${TARGET_APP}"
+
+if [[ -f "$DAEMON_PLIST" ]]; then
+  echo "==> Detected system LaunchDaemon (${DAEMON_LABEL}); restarting daemon..."
+  if sudo -n launchctl kickstart -k "system/${DAEMON_LABEL}" >/dev/null 2>&1; then
+    echo "==> Restarted system/${DAEMON_LABEL}"
+    sleep 2
+  else
+    echo "Note: Run 'sudo launchctl kickstart -k system/${DAEMON_LABEL}' to load the updated daemon binary."
+  fi
+fi
 
 if [[ "$NO_LAUNCH" == "false" ]]; then
   echo "==> Launching ${TARGET_APP}..."

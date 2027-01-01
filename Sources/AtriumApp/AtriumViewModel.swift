@@ -8,6 +8,53 @@ import Observation
 import ServiceManagement
 import UniformTypeIdentifiers
 
+/// Lightweight decoded snapshot polled from a running background `atrium-cli --daemon`
+/// so `Atrium.app` can act as a zero-conflict Menu Bar companion.
+struct DaemonMenuBarSnapshot: Decodable, Sendable, Equatable {
+    struct Metrics: Decodable, Sendable, Equatable {
+        let cpuPercent: Double
+        let residentMemoryMB: Double
+        let uptimeSeconds: Double
+        let childProcessCount: Int
+    }
+
+    struct WebConfig: Decodable, Sendable, Equatable {
+        let enabled: Bool
+        let port: UInt16
+        let bindAllInterfaces: Bool
+    }
+
+    struct PluginProcessMetrics: Decodable, Sendable, Equatable {
+        let residentMemoryMB: Double
+    }
+
+    struct Plugin: Decodable, Sendable, Equatable, Identifiable {
+        let id: String
+        let name: String
+        let iconSymbol: String
+        let healthState: String
+        let healthLabel: String
+        let statusDetail: String?
+        let exposedAccessoryCount: Int
+        let processMetrics: PluginProcessMetrics?
+    }
+
+    struct AccessoryStub: Decodable, Sendable, Equatable {
+        let id: String
+    }
+
+    let hubName: String
+    let isRunning: Bool
+    let webDashboard: WebConfig
+    let metrics: Metrics
+    let plugins: [Plugin]
+    let accessories: [AccessoryStub]
+
+    var activePluginCount: Int {
+        plugins.filter { $0.healthState == "running" || $0.healthState == "starting" }.count
+    }
+}
+
 @MainActor
 @Observable
 final class AtriumViewModel {
@@ -15,6 +62,8 @@ final class AtriumViewModel {
     private(set) var webServer: AtriumWebServer!
 
     var snapshot: AtriumEngineSnapshot = .empty
+    var daemonState: AtriumDaemonState?
+    var daemonSnapshot: DaemonMenuBarSnapshot?
     var isWebServerRunning: Bool = false
     var webServerPort: UInt16?
     var launchAtLogin: Bool = false
@@ -22,10 +71,29 @@ final class AtriumViewModel {
     var bannerMessage: String?
     var bannerIsError: Bool = false
 
+    var isDaemonMode: Bool { daemonState != nil }
+
+    var daemonLocalDashboardURL: URL? {
+        guard let daemonState, daemonState.webDashboardEnabled else { return nil }
+        return URL(string: "http://127.0.0.1:\(daemonState.webPort)")
+    }
+
+    var menuBarActivePluginCount: Int {
+        if isDaemonMode {
+            return daemonSnapshot?.activePluginCount ?? 0
+        }
+        return snapshot.activePluginCount
+    }
+
     private var started = false
     private var pollTask: Task<Void, Never>?
 
     var webDashboardURLs: [String] {
+        if let daemonState {
+            let port = daemonSnapshot?.webDashboard.port ?? daemonState.webPort
+            let bindAll = daemonSnapshot?.webDashboard.bindAllInterfaces ?? daemonState.bindAllInterfaces
+            return AtriumNetworkAddresses.dashboardURLs(port: port, bindAllInterfaces: bindAll)
+        }
         let port = webServerPort ?? snapshot.webDashboardPort
         return AtriumNetworkAddresses.dashboardURLs(
             port: port,
@@ -34,6 +102,11 @@ final class AtriumViewModel {
     }
 
     var primaryWebDashboardURL: URL? {
+        if let daemonState {
+            let port = daemonSnapshot?.webDashboard.port ?? daemonState.webPort
+            let bindAll = daemonSnapshot?.webDashboard.bindAllInterfaces ?? daemonState.bindAllInterfaces
+            return AtriumNetworkAddresses.primaryURL(port: port, bindAllInterfaces: bindAll)
+        }
         let port = webServerPort ?? snapshot.webDashboardPort
         return AtriumNetworkAddresses.primaryURL(
             port: port,
@@ -66,6 +139,17 @@ final class AtriumViewModel {
         guard !started else { return }
         started = true
 
+        if let runningDaemon = AtriumDaemonState.runningDaemon(paths: engine.paths) {
+            daemonState = runningDaemon
+            isWebServerRunning = runningDaemon.webDashboardEnabled
+            webServerPort = runningDaemon.webPort
+            Task {
+                await refreshDaemonStatus()
+                startDaemonPolling()
+            }
+            return
+        }
+
         Task {
             await engine.registerPlugin(AtriumProtectPlugin())
             _ = await engine.discoverExternalPlugins()
@@ -80,7 +164,51 @@ final class AtriumViewModel {
         }
     }
 
+    func refreshDaemonStatus() async {
+        guard let live = AtriumDaemonState.runningDaemon(paths: engine.paths) else {
+            return
+        }
+        daemonState = live
+        isWebServerRunning = live.webDashboardEnabled
+        webServerPort = live.webPort
+
+        guard live.webDashboardEnabled,
+              let url = URL(string: "http://127.0.0.1:\(live.webPort)/api/snapshot")
+        else { return }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        if let (data, resp) = try? await URLSession.shared.data(for: req),
+           let http = resp as? HTTPURLResponse,
+           http.statusCode == 200,
+           let decoded = try? JSONDecoder().decode(DaemonMenuBarSnapshot.self, from: data)
+        {
+            daemonSnapshot = decoded
+            isWebServerRunning = decoded.webDashboard.enabled
+            webServerPort = decoded.webDashboard.port
+        }
+    }
+
     func restartHub() {
+        if isDaemonMode {
+            guard let port = webServerPort ?? daemonState?.webPort,
+                  let url = URL(string: "http://127.0.0.1:\(port)/api/hub/restart")
+            else { return }
+            Task {
+                isBusy = true
+                defer { isBusy = false }
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = Data("{}".utf8)
+                req.timeoutInterval = 15.0
+                _ = try? await URLSession.shared.data(for: req)
+                try? await Task.sleep(for: .milliseconds(600))
+                await refreshDaemonStatus()
+            }
+            return
+        }
+
         Task {
             isBusy = true
             defer { isBusy = false }
@@ -93,6 +221,11 @@ final class AtriumViewModel {
     func shutdownAndQuit() {
         AtriumAppDelegate.shared?.allowTermination = true
         pollTask?.cancel()
+        if isDaemonMode {
+            // In system-service mode, quitting the menu bar companion leaves the LaunchDaemon running.
+            NSApplication.shared.terminate(nil)
+            return
+        }
         webServer.stop()
         isWebServerRunning = false
         Task {
@@ -478,6 +611,17 @@ final class AtriumViewModel {
                 try? await Task.sleep(for: .seconds(1.5))
                 guard !Task.isCancelled, let self else { break }
                 await self.refreshSnapshot()
+            }
+        }
+    }
+
+    private func startDaemonPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2.0))
+                guard !Task.isCancelled, let self else { break }
+                await self.refreshDaemonStatus()
             }
         }
     }

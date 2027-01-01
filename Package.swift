@@ -191,11 +191,12 @@ let package = Package(
             ]
         ),
 
-        // Headless CLI & diagnostics tool
+        // Headless CLI, LaunchDaemon runner & diagnostics tool
         .executableTarget(
             name: "AtriumCLI",
             dependencies: [
                 "AtriumCore",
+                "AtriumWeb",
                 "AtriumSDK",
                 "AtriumIPC",
                 "AtriumProtectPlugin",

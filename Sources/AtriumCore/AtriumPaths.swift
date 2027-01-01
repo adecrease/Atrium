@@ -41,6 +41,10 @@ public struct AtriumPaths: Sendable, Equatable {
         baseDirectory.appendingPathComponent("run", isDirectory: true)
     }
 
+    public var daemonStateFileURL: URL {
+        runDirectoryURL.appendingPathComponent("atrium-daemon.json", isDirectory: false)
+    }
+
     public var fallbackSecretsFileURL: URL {
         baseDirectory.appendingPathComponent("secrets.json", isDirectory: false)
     }

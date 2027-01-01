@@ -2,7 +2,10 @@ import AtriumCore
 import AtriumIPC
 import AtriumProtectPlugin
 import AtriumSDK
+import AtriumWeb
+import Darwin
 import Foundation
+import os
 
 @main
 struct AtriumCLIMain {
@@ -35,6 +38,7 @@ struct AtriumCLIMain {
             print("Config file: \(paths.configFileURL.path)")
             print("Plugins dir: \(paths.externalPluginsDirectoryURL.path)")
             print("Pairings:    \(paths.pairingsDirectoryURL.path)")
+            print("Daemon state:\(paths.daemonStateFileURL.path)")
             return 0
         case "plugins":
             let paths = AtriumPaths()
@@ -51,8 +55,18 @@ struct AtriumCLIMain {
                 }
             }
             return 0
+        case "daemon":
+            let sub = args.dropFirst().first ?? "status"
+            switch sub {
+            case "status":
+                return printDaemonStatus()
+            default:
+                fputs("Unknown daemon subcommand: \(sub)\nUse: atrium-cli daemon status\n", stderr)
+                return 2
+            }
         case "run":
-            return await runHeadless()
+            let isDaemon = args.dropFirst().contains("--daemon")
+            return await runHeadless(isDaemon: isDaemon)
         default:
             fputs("Unknown command: \(cmd)\n\n", stderr)
             printUsage()
@@ -60,25 +74,114 @@ struct AtriumCLIMain {
         }
     }
 
-    private static func runHeadless() async -> Int32 {
-        let engine = AtriumEngine()
+    private static func printDaemonStatus() -> Int32 {
+        let paths = AtriumPaths()
+        if let state = AtriumDaemonState.runningDaemon(paths: paths) {
+            let mode = state.bindAllInterfaces ? "LAN/VPN" : "Localhost"
+            print("Atrium daemon is RUNNING (pid=\(state.pid), webPort=\(state.webPort), web=\(state.webDashboardEnabled ? mode : "disabled"), started=\(state.startedAt.ISO8601Format()))")
+            return 0
+        } else {
+            print("Atrium daemon is NOT running.")
+            return 1
+        }
+    }
+
+    private static func runHeadless(isDaemon: Bool) async -> Int32 {
+        let paths = AtriumPaths()
+        let myPID = getpid()
+
+        if let existing = AtriumDaemonState.runningDaemon(paths: paths), existing.pid != myPID {
+            fputs("Atrium daemon is already running (pid=\(existing.pid), webPort=\(existing.webPort)). Refusing duplicate launch.\n", stderr)
+            return 1
+        }
+
+        let engine = AtriumEngine(paths: paths)
+        let webCoordinator = DaemonWebCoordinator(engine: engine, paths: paths, pid: myPID)
+        let webServer = AtriumWebServer(
+            engine: engine,
+            onWebConfigChanged: { enabled, port, bindAll in
+                await webCoordinator.applyConfig(enabled: enabled, port: port, bindAll: bindAll)
+            }
+        )
+        await webCoordinator.attach(webServer)
+
         await engine.registerPlugin(AtriumProtectPlugin())
         let extCount = await engine.discoverExternalPlugins()
-        print("Starting Atrium Hub headlessly (1 built-in plugin + \(extCount) external plugin(s))...")
+        let modeLabel = isDaemon ? "system daemon" : "headless"
+        print("Starting Atrium Hub (\(modeLabel), pid=\(myPID), 1 built-in plugin + \(extCount) external plugin(s))...")
+        fflush(stdout)
+
         await engine.start()
 
         let snap = await engine.snapshot()
-        print("Hub '\(snap.hubName)' running with \(snap.bridges.count) HAP server(s):")
-        for bridge in snap.bridges {
-            print("  - \(bridge.name) [\(bridge.kind.rawValue)] port=\(bridge.port ?? 0) code=\(bridge.setupCode ?? "—") paired=\(bridge.isPaired)")
-        }
-        print("Press Ctrl-C to stop.")
+        await webCoordinator.applyConfig(
+            enabled: snap.webDashboardEnabled,
+            port: snap.webDashboardPort,
+            bindAll: snap.webDashboardBindAllInterfaces
+        )
 
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(3600))
+        print("Hub '\(snap.hubName)' running with \(snap.bridges.count) HAP/Matter server(s):")
+        for bridge in snap.bridges {
+            print("  - \(bridge.name) [\(bridge.kind.rawValue)] port=\(bridge.port ?? 0) paired=\(bridge.isPaired)")
         }
+        if !isDaemon {
+            print("Press Ctrl-C to stop.")
+        }
+        fflush(stdout)
+
+        let signalName = await waitForShutdownSignal()
+        print("Received \(signalName); shutting down Atrium Hub cleanly...")
+        fflush(stdout)
+
+        await webCoordinator.stop()
         await engine.stop()
+        AtriumDaemonState.remove(paths: paths, onlyIfOwnedBy: myPID)
+        print("Atrium Hub stopped cleanly.")
+        fflush(stdout)
         return 0
+    }
+
+    /// Suspends until `SIGTERM` or `SIGINT` is delivered by launchd or the terminal.
+    private static func waitForShutdownSignal() async -> String {
+        struct SignalHolder: @unchecked Sendable {
+            var resumed = false
+            var sources: [DispatchSourceSignal] = []
+        }
+
+        return await withCheckedContinuation { continuation in
+            let queue = DispatchQueue(label: "dev.atrium.cli.signals")
+            let holder = OSAllocatedUnfairLock(initialState: SignalHolder())
+
+            let finish: @Sendable (String) -> Void = { name in
+                let toCancel: [DispatchSourceSignal]? = holder.withLock { state in
+                    guard !state.resumed else { return nil }
+                    state.resumed = true
+                    let active = state.sources
+                    state.sources.removeAll()
+                    return active
+                }
+                guard let toCancel else { return }
+                for src in toCancel {
+                    src.cancel()
+                }
+                continuation.resume(returning: name)
+            }
+
+            signal(SIGTERM, SIG_IGN)
+            signal(SIGINT, SIG_IGN)
+
+            let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
+            term.setEventHandler { finish("SIGTERM") }
+
+            let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: queue)
+            intr.setEventHandler { finish("SIGINT") }
+
+            holder.withLock { state in
+                state.sources = [term, intr]
+            }
+            term.resume()
+            intr.resume()
+        }
     }
 
     private static func printUsage() {
@@ -90,12 +193,75 @@ struct AtriumCLIMain {
               atrium-cli <command>
 
             COMMANDS:
-              paths     Show Atrium data, config, and external plugins paths
-              plugins   List built-in and discovered external JSON-RPC plugins
-              run       Run Atrium Hub headlessly in the terminal
-              version   Print version
-              help      Show this help message
+              paths           Show Atrium data, config, and external plugins paths
+              plugins         List built-in and discovered external JSON-RPC plugins
+              run [--daemon]  Run Atrium Hub headlessly (with Web Dashboard & SIGTERM handling)
+              daemon status   Check whether the Atrium background daemon is running
+              version         Print version
+              help            Show this help message
             """
         )
+    }
+}
+
+private actor DaemonWebCoordinator {
+    private let engine: AtriumEngine
+    private let paths: AtriumPaths
+    private let pid: Int32
+    private var webServer: AtriumWebServer?
+
+    init(engine: AtriumEngine, paths: AtriumPaths, pid: Int32) {
+        self.engine = engine
+        self.paths = paths
+        self.pid = pid
+    }
+
+    func attach(_ server: AtriumWebServer) {
+        self.webServer = server
+    }
+
+    func applyConfig(enabled: Bool, port: UInt16, bindAll: Bool) async {
+        guard let webServer else { return }
+        if !enabled {
+            webServer.stop()
+            let state = AtriumDaemonState(
+                pid: pid,
+                webPort: port,
+                webDashboardEnabled: false,
+                bindAllInterfaces: bindAll
+            )
+            try? state.save(to: paths)
+            return
+        }
+
+        do {
+            let bound = try await webServer.start(
+                configuration: AtriumWebServer.Configuration(port: port, bindAllInterfaces: bindAll)
+            )
+            let state = AtriumDaemonState(
+                pid: pid,
+                webPort: bound,
+                webDashboardEnabled: true,
+                bindAllInterfaces: bindAll
+            )
+            try? state.save(to: paths)
+        } catch {
+            await engine.logHub.log(
+                source: "web",
+                level: .error,
+                message: "Failed to start Web Dashboard on port \(port): \(error.localizedDescription)"
+            )
+            let state = AtriumDaemonState(
+                pid: pid,
+                webPort: port,
+                webDashboardEnabled: false,
+                bindAllInterfaces: bindAll
+            )
+            try? state.save(to: paths)
+        }
+    }
+
+    func stop() {
+        webServer?.stop()
     }
 }

@@ -549,4 +549,36 @@ struct AtriumEngineTests {
         await handle.setReachable(true)
         #expect(initialServer?.listeningPort != nil)
     }
+
+    @Test("AtriumDaemonState persists, detects stale PIDs, and respects owner-guarded removal")
+    func daemonStatePersistenceAndStaleDetection() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("atrium-daemon-state-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let paths = AtriumPaths(baseDirectory: tmp)
+        #expect(AtriumDaemonState.load(from: paths) == nil)
+        #expect(AtriumDaemonState.runningDaemon(paths: paths) == nil)
+
+        // Write a state record for an impossible / dead PID -> load works, runningDaemon returns nil
+        let stale = AtriumDaemonState(
+            pid: 999_999,
+            webPort: 8581,
+            webDashboardEnabled: true,
+            bindAllInterfaces: true
+        )
+        try stale.save(to: paths)
+        let loaded = AtriumDaemonState.load(from: paths)
+        #expect(loaded?.pid == 999_999)
+        #expect(loaded?.webPort == 8581)
+        #expect(AtriumDaemonState.runningDaemon(paths: paths) == nil)
+
+        // Removal guarded by a different PID does not delete another owner's state file
+        AtriumDaemonState.remove(paths: paths, onlyIfOwnedBy: 123_456)
+        #expect(AtriumDaemonState.load(from: paths) != nil)
+
+        // Removal guarded by the owning PID deletes the state file cleanly
+        AtriumDaemonState.remove(paths: paths, onlyIfOwnedBy: 999_999)
+        #expect(AtriumDaemonState.load(from: paths) == nil)
+    }
 }

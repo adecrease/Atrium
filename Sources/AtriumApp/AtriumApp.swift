@@ -20,14 +20,20 @@ struct AtriumApp: App {
             Label {
                 Text("Atrium")
             } icon: {
-                Image(systemName: viewModel.snapshot.activePluginCount > 0 ? "square.3.layers.3d.middle.filled" : "square.3.layers.3d")
+                Image(systemName: viewModel.menuBarActivePluginCount > 0 ? "square.3.layers.3d.middle.filled" : "square.3.layers.3d")
             }
         }
         .menuBarExtraStyle(.window)
 
         Window("Atrium", id: "dashboard") {
-            DashboardWindowView(viewModel: viewModel)
-                .frame(minWidth: 780, idealWidth: 960, maxWidth: .infinity, minHeight: 520, idealHeight: 640, maxHeight: .infinity)
+            Group {
+                if viewModel.isDaemonMode {
+                    DaemonDashboardWebView(viewModel: viewModel)
+                } else {
+                    DashboardWindowView(viewModel: viewModel)
+                }
+            }
+            .frame(minWidth: 780, idealWidth: 960, maxWidth: .infinity, minHeight: 520, idealHeight: 640, maxHeight: .infinity)
         }
         .defaultSize(width: 960, height: 640)
         .windowResizability(.contentMinSize)
