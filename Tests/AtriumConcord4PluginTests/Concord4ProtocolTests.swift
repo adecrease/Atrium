@@ -289,6 +289,17 @@ struct Concord4ProtocolTests {
         ])
         #expect(transport.writtenBuffers.contains(expectedAway))
 
+        // Raw zoneStatus for an unsynced zone (Zone 4) must NOT synthesize a bogus ContactSensor accessory
+        transport.simulatePanelPayload([
+            ConcordCommand.zoneStatus.rawValue,
+            0x01, 0x00, 0x00, 0x04,
+            ConcordZoneStateFlags.tripped.rawValue,
+        ])
+        try await Task.sleep(for: .milliseconds(60))
+        let snap3 = await engine.snapshot()
+        #expect(snap3.accessories.count == 3)
+        #expect(!snap3.accessories.contains(where: { $0.accessoryID == "zone-4" }))
+
         await engine.stop()
     }
 }

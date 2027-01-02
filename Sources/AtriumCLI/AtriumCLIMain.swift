@@ -65,8 +65,11 @@ struct AtriumCLIMain {
                 return 2
             }
         case "run":
-            let isDaemon = args.dropFirst().contains("--daemon")
-            return await runHeadless(isDaemon: isDaemon)
+            let subArgs = Array(args.dropFirst())
+            let isDaemon = subArgs.contains("--daemon")
+            let dataDir = optionValue("--data-dir", in: subArgs)
+            let logsDir = optionValue("--logs-dir", in: subArgs)
+            return await runHeadless(isDaemon: isDaemon, dataDir: dataDir, logsDir: logsDir)
         default:
             fputs("Unknown command: \(cmd)\n\n", stderr)
             printUsage()
@@ -86,8 +89,22 @@ struct AtriumCLIMain {
         }
     }
 
-    private static func runHeadless(isDaemon: Bool) async -> Int32 {
-        let paths = AtriumPaths()
+    private static func optionValue(_ flag: String, in args: [String]) -> String? {
+        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
+    private static func runHeadless(isDaemon: Bool, dataDir: String?, logsDir: String?) async -> Int32 {
+        let paths: AtriumPaths
+        if let dataDir, !dataDir.isEmpty {
+            let logsURL = logsDir.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            paths = AtriumPaths(
+                baseDirectory: URL(fileURLWithPath: dataDir, isDirectory: true),
+                logsDirectory: logsURL
+            )
+        } else {
+            paths = AtriumPaths()
+        }
         let myPID = getpid()
 
         if let existing = AtriumDaemonState.runningDaemon(paths: paths), existing.pid != myPID {

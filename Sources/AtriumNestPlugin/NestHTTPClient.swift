@@ -86,7 +86,7 @@ public actor NestSDMClient {
     private var cachedToken: NestOAuthToken?
     private var stateStore = NestSDMStateStore()
     private var pendingSetpoints: [String: PendingSetpointWrite] = [:]
-    private var debounceTasks: [String: Task<Void, Never>] = [:]
+    private var debounceTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var pollTask: Task<Void, Never>?
     private var pubsubTask: Task<Void, Never>?
     private var onThermostatsUpdated: (@Sendable ([NestThermostat]) -> Void)?
@@ -265,8 +265,8 @@ public actor NestSDMClient {
         pollTask = nil
         pubsubTask?.cancel()
         pubsubTask = nil
-        for task in debounceTasks.values {
-            task.cancel()
+        for entry in debounceTasks.values {
+            entry.task.cancel()
         }
         debounceTasks.removeAll()
         pendingSetpoints.removeAll()
@@ -587,8 +587,16 @@ public actor NestSDMClient {
 
     /// Flushes any debounced setpoint command for a device immediately (also handy in tests).
     public func flushPendingSetpoints(forDeviceID deviceID: String) async throws {
-        debounceTasks[deviceID]?.cancel()
+        debounceTasks[deviceID]?.task.cancel()
         debounceTasks.removeValue(forKey: deviceID)
+        try await executePendingSetpoints(forDeviceID: deviceID)
+    }
+
+    /// Executes the latest queued setpoint command for `deviceID` without cancelling the calling task.
+    private func executePendingSetpoints(forDeviceID deviceID: String, debounceToken: UUID? = nil) async throws {
+        if let debounceToken, debounceTasks[deviceID]?.token == debounceToken {
+            debounceTasks.removeValue(forKey: deviceID)
+        }
         guard let pending = pendingSetpoints.removeValue(forKey: deviceID),
               let current = thermostat(forDeviceID: deviceID)
         else { return }
@@ -635,13 +643,14 @@ public actor NestSDMClient {
     }
 
     private func scheduleSetpointFlush(deviceID: String) {
-        debounceTasks[deviceID]?.cancel()
+        debounceTasks[deviceID]?.task.cancel()
+        let token = UUID()
         let delay = writeDebounceDuration
-        debounceTasks[deviceID] = Task { [weak self] in
+        let task = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
             do {
-                try await self.flushPendingSetpoints(forDeviceID: deviceID)
+                try await self.executePendingSetpoints(forDeviceID: deviceID, debounceToken: token)
             } catch is CancellationError {
                 // Superseded by a newer slider adjustment.
             } catch let urlErr as URLError where urlErr.code == .cancelled {
@@ -650,6 +659,7 @@ public actor NestSDMClient {
                 await self.log(.error, "Failed to execute SDM setpoint command: \(error.localizedDescription)")
             }
         }
+        debounceTasks[deviceID] = (token: token, task: task)
     }
 
     private func executeCommand(

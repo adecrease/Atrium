@@ -344,4 +344,58 @@ struct NestPluginTests {
 
         await engine.stop()
     }
+
+    @Test("Debounced setpoint timer executes SetHeat without self-cancelling the HTTP request task")
+    func debouncedSetpointDoesNotSelfCancel() async throws {
+        let sentCommandBody = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        let sawCancelledTask = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        let transport = MockSDMTransport { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("oauth2.googleapis.com/token") {
+                return (200, Data(#"{"access_token":"access-debounce","expires_in":3600}"#.utf8))
+            } else if url.contains("/enterprises/proj-deb/devices") && !url.contains(":executeCommand") {
+                return (200, makeSDMDevicesResponse(
+                    projectID: "proj-deb",
+                    deviceID: "THERM-DEB-1",
+                    mode: "HEAT",
+                    heatCelsius: 21.0
+                ))
+            } else if url.contains(":executeCommand") {
+                if Task.isCancelled {
+                    sawCancelledTask.withLock { $0 = true }
+                    throw URLError(.cancelled)
+                }
+                sentCommandBody.withLock { $0 = req.httpBody }
+                return (200, Data(#"{}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let creds = NestSDMCredentials(
+            projectID: "proj-deb",
+            clientID: "client-deb",
+            clientSecret: "secret-deb",
+            refreshToken: "1//refresh-deb"
+        )
+        let client = NestSDMClient(
+            credentials: creds,
+            transport: transport,
+            writeDebounceDuration: .milliseconds(30)
+        )
+
+        let list = try await client.listThermostats()
+        #expect(list.count == 1)
+
+        // Trigger debounced target write WITHOUT calling flushPendingSetpoints manually
+        try await client.setTargetTemperature(deviceID: list[0].deviceID, celsius: 20.0)
+        try await Task.sleep(for: .milliseconds(150))
+
+        #expect(sawCancelledTask.withLock { $0 } == false)
+        let body = try #require(sentCommandBody.withLock { $0 })
+        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["command"] as? String == "sdm.devices.commands.ThermostatTemperatureSetpoint.SetHeat")
+        let params = try #require(json["params"] as? [String: Any])
+        #expect(params["heatCelsius"] as? Double == 20.0)
+    }
 }

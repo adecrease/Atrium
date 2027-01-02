@@ -56,6 +56,9 @@ launchctl bootout "system/${PLIST_LABEL}" >/dev/null 2>&1 || true
 sleep 0.5
 
 echo "==> Writing ${PLIST_PATH}..."
+# Note: Runs as root (no UserName key) so macOS 15+ Local Network Privacy (Apple TN3179)
+# exempts the daemon and its external LAN plugin processes (Dyson, Lutron, Roomba, Protect)
+# from silent pre-login socket blocks, while using --data-dir / --logs-dir for ${TARGET_USER}'s Atrium store.
 cat > "$PLIST_PATH" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -64,16 +67,15 @@ cat > "$PLIST_PATH" <<PLIST
     <key>Label</key>
     <string>${PLIST_LABEL}</string>
 
-    <key>UserName</key>
-    <string>${TARGET_USER}</string>
-    <key>GroupName</key>
-    <string>${TARGET_GROUP}</string>
-
     <key>ProgramArguments</key>
     <array>
         <string>${CLI_BIN}</string>
         <string>run</string>
         <string>--daemon</string>
+        <string>--data-dir</string>
+        <string>${DATA_DIR}</string>
+        <string>--logs-dir</string>
+        <string>${LOGS_DIR}</string>
     </array>
 
     <key>EnvironmentVariables</key>

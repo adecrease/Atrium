@@ -138,6 +138,8 @@ public actor ConcordClient {
     private var commandQueue: [QueuedCommand] = []
     private var activeCommand: QueuedCommand?
     private var ackTimeoutTask: Task<Void, Never>?
+    private var emptyEquipmentRetries = 0
+    private var lastUnknownZoneSyncAt: ContinuousClock.Instant?
 
     public init(
         transport: any ConcordTransport,
@@ -286,6 +288,7 @@ public actor ConcordClient {
         switch event {
         case .connected:
             parser.resetFrame()
+            emptyEquipmentRetries = 0
             await emit(.log(level: "info", message: "Connected to Concord 4 (\(transport.descriptionLabel)). Syncing equipment & state..."))
             await emit(.connected)
             Task { [weak self] in
@@ -451,6 +454,16 @@ public actor ConcordClient {
             }
 
         case .equipmentListComplete:
+            if zones.isEmpty && emptyEquipmentRetries < 3 {
+                emptyEquipmentRetries += 1
+                let attempt = emptyEquipmentRetries
+                await emit(.log(level: "warning", message: "Equipment list sync returned 0 zone(s); retrying Equipment List Request (0x02) (\(attempt)/3)..."))
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    try? await self?.requestEquipmentList()
+                }
+                return
+            }
             if partitions.isEmpty {
                 ensurePartition(1)
             }
@@ -476,6 +489,7 @@ public actor ConcordClient {
             await emit(.partitionUpdated(part))
 
         case .zoneData(let pNum, let area, let group, let zNum, let zType, let state, let name):
+            emptyEquipmentRetries = 0
             let isNew = zones[zNum] == nil
             let resolvedName = name.isEmpty ? (zones[zNum]?.name ?? "Zone \(zNum)") : name
             let inferred = ConcordTextDecoder.inferSensorType(groupNumber: group, zoneName: resolvedName)
@@ -498,16 +512,39 @@ public actor ConcordClient {
             await emit(.zoneUpdated(zone, isNew: isNew))
 
         case .zoneStatus(let pNum, let area, let zNum, let state):
-            let isNew = zones[zNum] == nil
-            let existing = zones[zNum]
+            // Never synthesize a fake ContactSensor for an unknown zone from a raw 0x21 status frame:
+            // without 0x04 Zone Equipment Data we don't know the real zone name or groupNumber
+            // (e.g. Motion vs Smoke vs Contact), and emitting a guessed ContactSensor would corrupt
+            // HomeKit's cached service type for that AID. Trigger an Equipment List resync instead.
+            guard let existing = zones[zNum] else {
+                if state.alarm {
+                    var part = ensurePartition(pNum, areaNumber: area)
+                    if !part.inAlarm {
+                        part.inAlarm = true
+                        partitions[pNum] = part
+                        await emit(.partitionUpdated(part))
+                    }
+                }
+                let now = ContinuousClock.now
+                let shouldResync = lastUnknownZoneSyncAt.map { now - $0 >= .seconds(10) } ?? true
+                if shouldResync {
+                    lastUnknownZoneSyncAt = now
+                    await emit(.log(level: "warning", message: "Received status for unsynced Zone \(zNum); requesting Equipment List (0x02) before registering."))
+                    Task { [weak self] in
+                        try? await self?.requestEquipmentList()
+                    }
+                }
+                return
+            }
+
             let zone = ConcordZoneState(
                 zoneNumber: zNum,
                 partitionNumber: pNum,
                 areaNumber: area,
-                groupNumber: existing?.groupNumber ?? 10,
-                zoneType: existing?.zoneType ?? .hardwired,
-                name: existing?.name ?? "Zone \(zNum)",
-                inferredSensorType: existing?.inferredSensorType ?? .contact,
+                groupNumber: existing.groupNumber,
+                zoneType: existing.zoneType,
+                name: existing.name,
+                inferredSensorType: existing.inferredSensorType,
                 tripped: state.tripped,
                 faulted: state.faulted,
                 alarm: state.alarm,
@@ -524,7 +561,7 @@ public actor ConcordClient {
                     await emit(.partitionUpdated(part))
                 }
             }
-            await emit(.zoneUpdated(zone, isNew: isNew))
+            await emit(.zoneUpdated(zone, isNew: false))
 
         case .armingLevel(let pNum, let area, _, let level):
             var part = ensurePartition(pNum, areaNumber: area)

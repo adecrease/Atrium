@@ -3,9 +3,11 @@ import Foundation
 /// Canonical on-disk directory layout for Atrium (`~/Library/Application Support/Atrium/` by default).
 public struct AtriumPaths: Sendable, Equatable {
     public let baseDirectory: URL
+    private let explicitLogsDirectory: URL?
 
-    public init(baseDirectory: URL = Self.defaultBaseDirectory()) {
+    public init(baseDirectory: URL = Self.defaultBaseDirectory(), logsDirectory: URL? = nil) {
         self.baseDirectory = baseDirectory
+        self.explicitLogsDirectory = logsDirectory
     }
 
     public static func defaultBaseDirectory() -> URL {
@@ -51,6 +53,9 @@ public struct AtriumPaths: Sendable, Equatable {
 
     /// Rolling disk log directory (`~/Library/Logs/Atrium/` for the default install, or `<baseDirectory>/logs/` for isolated test paths).
     public var logsDirectoryURL: URL {
+        if let explicitLogsDirectory {
+            return explicitLogsDirectory
+        }
         if baseDirectory.standardizedFileURL == Self.defaultBaseDirectory().standardizedFileURL {
             let libraryLogs = FileManager.default.urls(
                 for: .libraryDirectory,

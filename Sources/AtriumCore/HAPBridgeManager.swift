@@ -549,7 +549,7 @@ public actor HAPBridgeManager {
                     bridgesNeedingConfigBumpBeforePublish.insert(bridgeID)
                 }
                 let registeredCount = accessories.values.filter { $0.bridgeID == bridgeID }.count
-                let delayMs = (registeredCount >= managed.expectedStartupAccessoryCount) ? 250 : 1500
+                let delayMs = (registeredCount >= managed.expectedStartupAccessoryCount) ? 250 : 8000
                 scheduleDeferredBridgeStart(bridgeID: bridgeID, delayMilliseconds: delayMs)
             } else if shouldBump {
                 scheduleDebouncedConfigBump(bridgeID: bridgeID)
@@ -1399,8 +1399,13 @@ public actor HAPBridgeManager {
                 isListening: false
             )
             servers[bridgeID] = managed
-            // Safety fallback: open the bridge after 6s even if one plugin/device is offline at boot.
-            scheduleDeferredBridgeStart(bridgeID: bridgeID, delayMilliseconds: 6000)
+            // For child bridges expecting persisted accessories, NEVER open with 0 accessories on a
+            // blind timer — doing so lets Apple Home fetch an empty /accessories list and wipe rooms
+            // & automations for every accessory on the bridge. Wait until the plugin registers at least
+            // one accessory (mainBridge retains a 6s fallback in case all plugins migrated to child bridges).
+            if kind != .childBridge {
+                scheduleDeferredBridgeStart(bridgeID: bridgeID, delayMilliseconds: 6000)
+            }
             await logHub.log(
                 source: "hap",
                 level: .info,
@@ -1542,6 +1547,11 @@ public actor HAPBridgeManager {
     private func startDeferredBridge(bridgeID: String) async {
         deferredBonjourTasks.removeValue(forKey: bridgeID)
         guard var managed = servers[bridgeID], !managed.isListening else { return }
+
+        let registeredCount = accessories.values.filter { $0.bridgeID == bridgeID }.count
+        if managed.kind == .childBridge && managed.expectedStartupAccessoryCount > 0 && registeredCount == 0 {
+            return
+        }
 
         if bridgesNeedingConfigBumpBeforePublish.remove(bridgeID) != nil {
             _ = try? await managed.pairingStore.incrementConfigurationNumber()

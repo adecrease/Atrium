@@ -25,7 +25,8 @@ public struct AtriumDaemonState: Sendable, Codable, Equatable {
         self.startedAt = startedAt
     }
 
-    /// Writes daemon runtime state atomically (`0600`) to `paths.daemonStateFileURL`.
+    /// Writes daemon runtime state atomically (`0644`, non-secret PID/port metadata) to `paths.daemonStateFileURL`
+    /// so `Atrium.app` running as the logged-in user can detect a root-owned `LaunchDaemon`.
     public func save(to paths: AtriumPaths = AtriumPaths()) throws {
         try paths.ensureBaseDirectories()
         let encoder = JSONEncoder()
@@ -34,7 +35,7 @@ public struct AtriumDaemonState: Sendable, Codable, Equatable {
         let data = try encoder.encode(self)
         let url = paths.daemonStateFileURL
         try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
     }
 
     /// Removes the daemon runtime state file if it belongs to `pid` (or unconditionally if `onlyIfOwnedBy` is nil).
