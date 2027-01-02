@@ -65,6 +65,8 @@ public enum SDKToHAPMapper {
         case .statelessProgrammableSwitch: return HAPUUID.statelessProgrammableSwitch
         case .serviceLabel: return HAPUUID.serviceLabel
         case .doorbell: return HAPUUID.doorbell
+        case .irrigationSystem: return HAPUUID.irrigationSystem
+        case .valve: return HAPUUID.valve
         case .custom(let uuid): return uuid
         }
     }
@@ -127,6 +129,13 @@ public enum SDKToHAPMapper {
         case .programmableSwitchEvent: return HAPUUID.programmableSwitchEvent
         case .serviceLabelIndex: return HAPUUID.serviceLabelIndex
         case .serviceLabelNamespace: return HAPUUID.serviceLabelNamespace
+        case .programMode: return HAPUUID.programMode
+        case .inUse: return HAPUUID.inUse
+        case .setDuration: return HAPUUID.setDuration
+        case .remainingDuration: return HAPUUID.remainingDuration
+        case .valveType: return HAPUUID.valveType
+        case .isConfigured: return HAPUUID.isConfigured
+        case .configuredName: return HAPUUID.configuredName
         case .custom(let uuid): return uuid
         }
     }
@@ -158,6 +167,8 @@ public enum SDKToHAPMapper {
             return .arcdegrees
         case .currentAmbientLightLevel:
             return .lux
+        case .setDuration, .remainingDuration:
+            return .seconds
         default:
             return nil
         }

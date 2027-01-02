@@ -332,11 +332,14 @@ public actor AtriumEngine {
         pathMonitor?.cancel()
         pathMonitor = nil
 
+        // Stop HAP/Matter listeners & Bonjour FIRST so plugin shutdown unregistrations never
+        // bump c# or expose a half-torn-down /accessories database to Home Hubs during restart.
+        await bridgeManager.stopAll()
+
         for id in pluginOrder {
             await stopPlugin(id: id)
         }
 
-        await bridgeManager.stopAll()
         endAppNapAssertion()
         await logHub.log(source: "core", level: .info, message: "Atrium Hub stopped")
     }

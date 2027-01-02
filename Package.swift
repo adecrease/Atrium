@@ -14,6 +14,7 @@ let package = Package(
         .executable(name: "atrium-plugin-lutron", targets: ["AtriumLutronPluginBin"]),
         .executable(name: "atrium-plugin-dyson", targets: ["AtriumDysonPluginBin"]),
         .executable(name: "atrium-plugin-roomba", targets: ["AtriumRoombaPluginBin"]),
+        .executable(name: "atrium-plugin-rainbird", targets: ["AtriumRainBirdPluginBin"]),
         .library(name: "AtriumMedia", targets: ["AtriumMedia"]),
         .library(name: "AtriumHAP", targets: ["AtriumHAP"]),
         .library(name: "AtriumMatter", targets: ["AtriumMatter"]),
@@ -27,6 +28,7 @@ let package = Package(
         .library(name: "AtriumLutronPlugin", targets: ["AtriumLutronPlugin"]),
         .library(name: "AtriumDysonPlugin", targets: ["AtriumDysonPlugin"]),
         .library(name: "AtriumRoombaPlugin", targets: ["AtriumRoombaPlugin"]),
+        .library(name: "AtriumRainBirdPlugin", targets: ["AtriumRainBirdPlugin"]),
     ],
     targets: [
         // Pure-Swift RTSPS ingest, RTP/H.264/Audio depacketizers, GOP ring buffer, SRTP, fMP4, Talkback
@@ -179,6 +181,23 @@ let package = Package(
             ]
         ),
 
+        // Pure-Swift local LAN Rain Bird LNK/LNK2 Irrigation System plugin library
+        .target(
+            name: "AtriumRainBirdPlugin",
+            dependencies: [
+                "AtriumSDK",
+            ]
+        ),
+
+        // Standalone out-of-process JSON-RPC 2.0 executable for Rain Bird Irrigation
+        .executableTarget(
+            name: "AtriumRainBirdPluginBin",
+            dependencies: [
+                "AtriumRainBirdPlugin",
+                "AtriumIPC",
+            ]
+        ),
+
         // Native macOS MenuBarExtra + SwiftUI Dashboard application (only links in-process media plugins)
         .executableTarget(
             name: "AtriumApp",
@@ -299,6 +318,15 @@ let package = Package(
                 "AtriumCore",
                 "AtriumSDK",
                 "AtriumMatter",
+            ]
+        ),
+        .testTarget(
+            name: "AtriumRainBirdPluginTests",
+            dependencies: [
+                "AtriumRainBirdPlugin",
+                "AtriumCore",
+                "AtriumSDK",
+                "AtriumHAP",
             ]
         ),
     ]

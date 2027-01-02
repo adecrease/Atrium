@@ -70,6 +70,8 @@ public enum ServiceKind: Sendable, Codable, Equatable, Hashable {
     case statelessProgrammableSwitch
     case serviceLabel
     case doorbell
+    case irrigationSystem
+    case valve
     case custom(uuid: String)
 
     /// Stable string identifier for JSON-RPC and persistent IID mapping.
@@ -102,6 +104,8 @@ public enum ServiceKind: Sendable, Codable, Equatable, Hashable {
         case .statelessProgrammableSwitch: return "statelessProgrammableSwitch"
         case .serviceLabel: return "serviceLabel"
         case .doorbell: return "doorbell"
+        case .irrigationSystem: return "irrigationSystem"
+        case .valve: return "valve"
         case .custom(let uuid): return "custom:\(uuid)"
         }
     }
@@ -135,6 +139,8 @@ public enum ServiceKind: Sendable, Codable, Equatable, Hashable {
         case "statelessProgrammableSwitch": self = .statelessProgrammableSwitch
         case "serviceLabel": self = .serviceLabel
         case "doorbell": self = .doorbell
+        case "irrigationSystem": self = .irrigationSystem
+        case "valve": self = .valve
         default:
             if canonicalName.hasPrefix("custom:") {
                 self = .custom(uuid: String(canonicalName.dropFirst("custom:".count)))
@@ -214,6 +220,13 @@ public enum CharacteristicKind: Sendable, Codable, Equatable, Hashable {
     case programmableSwitchEvent
     case serviceLabelIndex
     case serviceLabelNamespace
+    case programMode
+    case inUse
+    case setDuration
+    case remainingDuration
+    case valveType
+    case isConfigured
+    case configuredName
     case custom(uuid: String)
 
     public var canonicalName: String {
@@ -274,6 +287,13 @@ public enum CharacteristicKind: Sendable, Codable, Equatable, Hashable {
         case .programmableSwitchEvent: return "programmableSwitchEvent"
         case .serviceLabelIndex: return "serviceLabelIndex"
         case .serviceLabelNamespace: return "serviceLabelNamespace"
+        case .programMode: return "programMode"
+        case .inUse: return "inUse"
+        case .setDuration: return "setDuration"
+        case .remainingDuration: return "remainingDuration"
+        case .valveType: return "valveType"
+        case .isConfigured: return "isConfigured"
+        case .configuredName: return "configuredName"
         case .custom(let uuid): return "custom:\(uuid)"
         }
     }
@@ -336,6 +356,13 @@ public enum CharacteristicKind: Sendable, Codable, Equatable, Hashable {
         case "programmableSwitchEvent": self = .programmableSwitchEvent
         case "serviceLabelIndex": self = .serviceLabelIndex
         case "serviceLabelNamespace": self = .serviceLabelNamespace
+        case "programMode": self = .programMode
+        case "inUse": self = .inUse
+        case "setDuration": self = .setDuration
+        case "remainingDuration": self = .remainingDuration
+        case "valveType": self = .valveType
+        case "isConfigured": self = .isConfigured
+        case "configuredName": self = .configuredName
         default:
             if canonicalName.hasPrefix("custom:") {
                 self = .custom(uuid: String(canonicalName.dropFirst("custom:".count)))

@@ -112,4 +112,8 @@ if [[ -x "$ROOT_DIR/Scripts/install-roomba-plugin.sh" ]]; then
   "$ROOT_DIR/Scripts/install-roomba-plugin.sh"
 fi
 
+if [[ -x "$ROOT_DIR/Scripts/install-rainbird-plugin.sh" ]]; then
+  "$ROOT_DIR/Scripts/install-rainbird-plugin.sh"
+fi
+
 echo "Launch with: open \"$APP_DIR\""

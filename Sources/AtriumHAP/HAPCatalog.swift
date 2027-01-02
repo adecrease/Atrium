@@ -27,6 +27,8 @@ public extension HAPUUID {
     static let airPurifier = "BB"
     static let heaterCooler = "BC"
     static let serviceLabel = "CC"
+    static let irrigationSystem = "CF"
+    static let valve = "D0"
 
     // MARK: - General Characteristics
     static let brightness = "8"
@@ -81,6 +83,13 @@ public extension HAPUUID {
     static let serviceLabelIndex = "CB"
     static let serviceLabelNamespace = "CD"
     static let colorTemperature = "CE"
+    static let programMode = "D1"
+    static let inUse = "D2"
+    static let setDuration = "D3"
+    static let remainingDuration = "D4"
+    static let valveType = "D5"
+    static let isConfigured = "D6"
+    static let configuredName = "E3"
 }
 
 /// High-level catalog helpers for constructing valid standard HomeKit accessories and services
